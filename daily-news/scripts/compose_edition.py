@@ -125,6 +125,7 @@ def merge_articles(edition: dict, payload) -> None:
     rows = payload if isinstance(payload, list) else payload.get("articles")
     if not isinstance(rows, list):
         raise SystemExit("inbox/articles.json must be a list")
+    used = _reserved_ids(edition, "articles")
     cleaned = []
     for item in rows:
         if not isinstance(item, dict):
@@ -135,7 +136,7 @@ def merge_articles(edition: dict, payload) -> None:
             continue
         cleaned.append(
             {
-                "id": _slug(item.get("id") or headline),
+                "id": _allocate_id(item.get("id") or headline, used),
                 "kicker": str(item.get("kicker") or "Worth reading").strip(),
                 "headline": headline,
                 "source": str(item.get("source") or "").strip(),
@@ -153,6 +154,7 @@ def merge_projects(edition: dict, payload) -> None:
     rows = payload if isinstance(payload, list) else payload.get("projects")
     if not isinstance(rows, list):
         raise SystemExit("inbox/projects.json must be a list")
+    used = _reserved_ids(edition, "projects")
     cleaned = []
     for item in rows:
         if not isinstance(item, dict):
@@ -163,7 +165,7 @@ def merge_projects(edition: dict, payload) -> None:
         href = _http(item.get("href") or item.get("url"))
         cleaned.append(
             {
-                "id": _slug(item.get("id") or headline),
+                "id": _allocate_id(item.get("id") or headline, used),
                 "kicker": str(item.get("kicker") or item.get("name") or "Desk").strip(),
                 "late": bool(item.get("late")),
                 "headline": headline,
@@ -195,6 +197,29 @@ def merge_lead(edition: dict, payload) -> None:
 def _slug(value) -> str:
     text = re.sub(r"[^a-z0-9]+", "-", str(value).strip().lower()).strip("-")
     return (text or "item")[:80]
+
+
+def _reserved_ids(edition: dict, replacing: str) -> set[str]:
+    used = set()
+    for key in ("projects", "articles"):
+        if key == replacing:
+            continue
+        for item in edition.get(key) or []:
+            if isinstance(item, dict) and item.get("id"):
+                used.add(str(item["id"]))
+    return used
+
+
+def _allocate_id(base, used: set[str]) -> str:
+    slug = _slug(base)
+    candidate = slug
+    number = 2
+    while candidate in used:
+        suffix = f"-{number}"
+        candidate = f"{slug[: 80 - len(suffix)]}{suffix}"
+        number += 1
+    used.add(candidate)
+    return candidate
 
 
 def polish_deck(deck: str, headline: str, model: str, host: str) -> str:

@@ -133,9 +133,7 @@ class ComposeTests(unittest.TestCase):
                 "paragraphs": "One paragraph is enough.",
             }
         ]
-        (self.root / "inbox" / "articles.json").write_text(
-            json.dumps(articles), encoding="utf-8"
-        )
+        (self.root / "inbox" / "articles.json").write_text(json.dumps(articles), encoding="utf-8")
         (self.root / "inbox" / "lead.json").write_text(
             json.dumps({"deck": "A shorter deck for the second edition of the paper."}),
             encoding="utf-8",
@@ -147,6 +145,29 @@ class ComposeTests(unittest.TestCase):
             edition["lead"]["deck"], "A shorter deck for the second edition of the paper."
         )
         self.assertEqual(edition["lead"]["headline"], "A quiet morning")
+
+    def test_duplicate_headlines_get_distinct_ids(self):
+        projects = [
+            {"headline": "Status update", "paragraphs": ["One."]},
+            {"headline": "Status update", "paragraphs": ["Two."]},
+        ]
+        articles = [
+            {
+                "headline": "Status update",
+                "url": "https://example.com/a",
+                "paragraphs": ["Clip."],
+            }
+        ]
+        (self.root / "inbox" / "projects.json").write_text(json.dumps(projects), encoding="utf-8")
+        (self.root / "inbox" / "articles.json").write_text(json.dumps(articles), encoding="utf-8")
+        edition = compose_edition.compose(self.root, published="2026-11-29T19:40:00-05:00")
+        ids = [item["id"] for item in edition["projects"] + edition["articles"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(edition["articles"][0]["id"], "status-update")
+        self.assertEqual(
+            [item["id"] for item in edition["projects"]],
+            ["status-update-2", "status-update-3"],
+        )
 
     def test_accept_deck_strips_thinking_and_rejects_rambling(self):
         good = compose_edition.accept_deck(

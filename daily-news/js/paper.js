@@ -303,6 +303,20 @@
       root.append(front, renderDesks(), renderReading(), renderJobs());
     }
     renderColophon();
+    const heading = story ? root.querySelector(".story h2") : null;
+    if (heading) {
+      heading.tabIndex = -1;
+      heading.focus({ preventScroll: true });
+      heading.scrollIntoView({ block: "start" });
+      return;
+    }
+    const sectionId = (location.hash || "").replace(/^#/, "");
+    if (!sectionId || sectionId === "top" || sectionId.startsWith("story=")) {
+      window.scrollTo(0, 0);
+      return;
+    }
+    const section = document.getElementById(sectionId);
+    if (section) section.scrollIntoView({ block: "start" });
   }
 
   window.addEventListener("hashchange", render);

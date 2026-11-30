@@ -9,7 +9,7 @@ This directory is not part of the z/VM exporter. It is in this repository becaus
 From this directory:
 
 ```bash
-python3 -m http.server 8765
+python3 -m http.server 8765 --bind 127.0.0.1
 ```
 
 Open `http://127.0.0.1:8765/`. The page also opens from `index.html` on disk, because `data/edition.js` is loaded as a script.
