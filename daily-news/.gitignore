@@ -1,0 +1,6 @@
+inbox/jobs.json
+inbox/articles.json
+inbox/projects.json
+inbox/lead.json
+__pycache__/
+*.py[cod]

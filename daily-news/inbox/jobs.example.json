@@ -1,0 +1,24 @@
+{
+  "dynatrace": [
+    {
+      "title": "Senior observability engineer",
+      "company": "Example",
+      "where": "Remote, United States",
+      "posted": "2026-11-29",
+      "terms": "Full time",
+      "summary": "One sentence from the daily search. The composer copies this into the classifieds.",
+      "url": "https://example.com/jobs/dynatrace"
+    }
+  ],
+  "zvm": [
+    {
+      "title": "z/VM systems programmer",
+      "company": "Example",
+      "where": "Hybrid",
+      "posted": "2026-11-29",
+      "terms": "Contract",
+      "summary": "A z/VM listing from the same daily run.",
+      "url": "https://example.com/jobs/zvm"
+    }
+  ]
+}
