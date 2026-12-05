@@ -8,6 +8,7 @@ from __future__ import annotations
 from prometheus_client import CollectorRegistry, generate_latest
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
 
+from zvm_otel_exporter.batch import ExporterStats
 from zvm_otel_exporter.catalog import CATALOG, prometheus_label, prometheus_name
 from zvm_otel_exporter.models import Sample, Snapshot, samples_for_export
 
@@ -41,7 +42,30 @@ class SnapshotCollector:
             yield family
 
 
-def render_prometheus(snapshot: Snapshot) -> bytes:
+def render_prometheus(snapshot: Snapshot, stats: ExporterStats | None = None) -> bytes:
     registry = CollectorRegistry(auto_describe=False)
     registry.register(SnapshotCollector(snapshot))
-    return generate_latest(registry)
+    body = generate_latest(registry)
+    if stats is not None:
+        body += render_internal(stats)
+    return body
+
+
+def render_internal(stats: ExporterStats) -> bytes:
+    duration, exported, dropped, depth = stats.snapshot()
+    text = (
+        "# HELP zvm_exporter_scrape_duration_seconds Seconds spent collecting the latest scrape.\n"
+        "# TYPE zvm_exporter_scrape_duration_seconds gauge\n"
+        f"zvm_exporter_scrape_duration_seconds {duration:.6f}\n"
+        "# HELP zvm_exporter_samples_exported_total Samples the OTLP collector accepted.\n"
+        "# TYPE zvm_exporter_samples_exported_total counter\n"
+        f"zvm_exporter_samples_exported_total {exported:.1f}\n"
+        "# HELP zvm_exporter_samples_dropped_total Samples dropped because the OTLP queue was full"
+        " or shutdown ran out of time.\n"
+        "# TYPE zvm_exporter_samples_dropped_total counter\n"
+        f"zvm_exporter_samples_dropped_total {dropped:.1f}\n"
+        "# HELP zvm_exporter_buffer_depth OTLP batches waiting for the collector.\n"
+        "# TYPE zvm_exporter_buffer_depth gauge\n"
+        f"zvm_exporter_buffer_depth {depth:.1f}\n"
+    )
+    return text.encode("utf-8")

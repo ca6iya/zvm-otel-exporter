@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- OTLP metric batches sit in a bounded queue and are retried with exponential backoff when the collector is down. `SIGTERM` and `SIGINT` flush the queue. `/healthz` answers on the Prometheus port. `/metrics` adds `zvm_exporter_scrape_duration_seconds`, `zvm_exporter_samples_exported_total`, `zvm_exporter_samples_dropped_total`, and `zvm_exporter_buffer_depth`.
+- `zvm-agent` accepts synthetic CP Monitor frames (`--monitor-frames`), skips malformed records, and uses the same kind of queue so a collector restart does not drop recovered samples. `/dev/monreader` is still not opened. `--health-addr` serves `/healthz` and the same process metrics.
 - Optional state-change events. Off by default. The first scrape is a baseline. Later changes become OTLP logs and `zvm.events`, with a per-cycle cap and flap suppression. No extra Feilong or CP calls. A carried or incomplete scrape does not confirm a logon or logoff.
 - `ROADMAP.md` for later collector and packaging work.
 - A Docker Compose demo for the fixture Feilong server, the exporter, Prometheus, and Grafana. The fixture is synthetic. Image tags are pinned.

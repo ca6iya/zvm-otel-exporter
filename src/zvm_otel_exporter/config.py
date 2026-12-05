@@ -107,6 +107,9 @@ class OtlpConfig:
     headers: dict[str, str] = field(default_factory=dict)
     insecure: bool = False
     timeout: float = 10.0
+    queue_size: int = 8
+    backoff_initial: float = 1.0
+    backoff_max: float = 60.0
 
 
 @dataclass
@@ -255,6 +258,12 @@ def validate(config: Config) -> None:
             errors.append("OTLP protocol must be grpc or http")
         if config.otlp.timeout <= 0:
             errors.append("OTLP timeout must be positive")
+    if not 1 <= config.otlp.queue_size <= 1024:
+        errors.append("OTLP queue size must be from 1 to 1024")
+    if config.otlp.backoff_initial <= 0:
+        errors.append("OTLP backoff initial must be positive")
+    if config.otlp.backoff_max < config.otlp.backoff_initial:
+        errors.append("OTLP backoff max must be at least the initial delay")
     if config.events.max_per_cycle < 1 or config.events.max_per_cycle > 5000:
         errors.append("events max_per_cycle must be from 1 to 5000")
     if config.events.confirmations < 1 or config.events.confirmations > 5:
@@ -358,9 +367,30 @@ def _apply_file(config: Config, path: Path) -> Config:
     if "otlp" in loaded:
         raw = _mapping(loaded["otlp"], "otlp")
         _reject_unknown(
-            raw, {"enabled", "endpoint", "protocol", "headers", "insecure", "timeout"}, "otlp"
+            raw,
+            {
+                "enabled",
+                "endpoint",
+                "protocol",
+                "headers",
+                "insecure",
+                "timeout",
+                "queue_size",
+                "backoff_initial",
+                "backoff_max",
+            },
+            "otlp",
         )
-        for key in ("enabled", "endpoint", "protocol", "insecure", "timeout"):
+        for key in (
+            "enabled",
+            "endpoint",
+            "protocol",
+            "insecure",
+            "timeout",
+            "queue_size",
+            "backoff_initial",
+            "backoff_max",
+        ):
             if key in raw and raw[key] is not None:
                 otlp[key] = raw[key]
         if "headers" in raw and raw["headers"] is not None:
@@ -397,6 +427,9 @@ def _apply_file(config: Config, path: Path) -> Config:
             headers=dict(otlp["headers"]),
             insecure=bool(otlp["insecure"]),
             timeout=float(otlp["timeout"]),
+            queue_size=int(otlp["queue_size"]),
+            backoff_initial=float(otlp["backoff_initial"]),
+            backoff_max=float(otlp["backoff_max"]),
         ),
         collectors=CollectorToggles(**{key: bool(collectors[key]) for key in _COLLECTORS}),
         vmcp=vmcp,
@@ -578,6 +611,12 @@ def _apply_env(config: Config, env: Mapping[str, str]) -> Config:
         )
     if "ZVM_EXPORTER_OTLP_TIMEOUT" in env:
         otlp_updates["timeout"] = float(env["ZVM_EXPORTER_OTLP_TIMEOUT"])
+    if "ZVM_EXPORTER_OTLP_QUEUE_SIZE" in env:
+        otlp_updates["queue_size"] = int(env["ZVM_EXPORTER_OTLP_QUEUE_SIZE"])
+    if "ZVM_EXPORTER_OTLP_BACKOFF_INITIAL" in env:
+        otlp_updates["backoff_initial"] = float(env["ZVM_EXPORTER_OTLP_BACKOFF_INITIAL"])
+    if "ZVM_EXPORTER_OTLP_BACKOFF_MAX" in env:
+        otlp_updates["backoff_max"] = float(env["ZVM_EXPORTER_OTLP_BACKOFF_MAX"])
     if otlp_updates:
         otlp = replace(otlp, **otlp_updates)
 

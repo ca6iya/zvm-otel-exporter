@@ -50,6 +50,7 @@ pub struct Paths {
     pub proc_root: PathBuf,
     pub hypfs: PathBuf,
     pub monitor_file: Option<PathBuf>,
+    pub monitor_frames: Option<PathBuf>,
     pub host_name: String,
     pub system_name: String,
     pub guest_name: String,
@@ -63,6 +64,7 @@ impl Default for Paths {
             proc_root: PathBuf::from("/proc"),
             hypfs: PathBuf::from("/sys/kernel/debug/s390_hypfs/diag_2fc"),
             monitor_file: None,
+            monitor_frames: None,
             host_name: String::new(),
             system_name: String::new(),
             guest_name: String::new(),
@@ -249,25 +251,29 @@ pub fn collect(paths: &Paths) -> Result<Snapshot> {
     }
 
     if let Some(path) = &paths.monitor_file {
-        let metadata = fs::metadata(path)
-            .map_err(|_| Error::new(format!("cannot read {}", path.display())))?;
-        if !metadata.is_file() {
-            return Err(Error::new(format!(
-                "monitor file must be a regular file: {}",
-                path.display()
-            )));
-        }
-        let text = read_text(path, SYSINFO_CAP)?;
+        let text = String::from_utf8_lossy(&monitor_bytes(path)?).into_owned();
         for guest in monitor::parse_fixture(&text)? {
-            points.push(Point {
-                name: MONITOR_GUEST_CPU_TIME,
-                description: "Cumulative virtual CPU seconds from the monitor fixture.",
-                unit: "s",
-                kind: Kind::Counter,
-                attributes: vec![("zvm.guest.id".to_string(), guest.id)],
-                value: guest.cpu_time_seconds,
-                start_unix_nano: 0,
-            });
+            points.push(monitor_point(
+                guest,
+                "Cumulative virtual CPU seconds from the monitor fixture.",
+            ));
+        }
+    }
+
+    if let Some(path) = &paths.monitor_frames {
+        let parsed = monitor::parse_frames(&monitor_bytes(path)?);
+        if parsed.skipped > 0 {
+            eprintln!(
+                "zvm-agent: skipped {} malformed monitor frame(s) in {}",
+                parsed.skipped,
+                path.display()
+            );
+        }
+        for guest in parsed.guests {
+            points.push(monitor_point(
+                guest,
+                "Cumulative virtual CPU seconds recovered from a synthetic monitor frame.",
+            ));
         }
     }
 
@@ -285,6 +291,30 @@ pub fn unix_nanos() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos() as u64)
         .unwrap_or(0)
+}
+
+fn monitor_point(guest: monitor::MonitorGuest, description: &'static str) -> Point {
+    Point {
+        name: MONITOR_GUEST_CPU_TIME,
+        description,
+        unit: "s",
+        kind: Kind::Counter,
+        attributes: vec![("zvm.guest.id".to_string(), guest.id)],
+        value: guest.cpu_time_seconds,
+        start_unix_nano: 0,
+    }
+}
+
+fn monitor_bytes(path: &Path) -> Result<Vec<u8>> {
+    let metadata =
+        fs::metadata(path).map_err(|_| Error::new(format!("cannot read {}", path.display())))?;
+    if !metadata.is_file() {
+        return Err(Error::new(format!(
+            "monitor file must be a regular file: {}",
+            path.display()
+        )));
+    }
+    read_bytes(path, SYSINFO_CAP)
 }
 
 fn gauge(name: &'static str, description: &'static str, unit: &'static str, value: f64) -> Point {
@@ -477,6 +507,7 @@ mod tests {
             proc_root,
             hypfs: root.join("diag_2fc"),
             monitor_file: Some(root.join("monitor.txt")),
+            monitor_frames: None,
             host_name: String::new(),
             system_name: String::new(),
             guest_name: String::new(),
@@ -557,6 +588,7 @@ mod tests {
             proc_root: proc_root.clone(),
             hypfs: root.join("missing-hypfs"),
             monitor_file: Some(proc_root),
+            monitor_frames: None,
             host_name: String::new(),
             system_name: String::new(),
             guest_name: String::new(),
@@ -574,6 +606,49 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("exceeds"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn synthetic_frames_keep_a_guest_after_a_bad_record() {
+        let root = std::env::temp_dir().join(format!("zvm-agent-frames-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let proc_root = root.join("proc");
+        fs::create_dir_all(proc_root.join("net")).unwrap();
+        fs::write(proc_root.join("stat"), "cpu0 1 0 0 0 0 0 0 0 0 0\n").unwrap();
+        fs::write(
+            proc_root.join("meminfo"),
+            "MemTotal: 1024 kB\nMemAvailable: 512 kB\n",
+        )
+        .unwrap();
+        fs::write(proc_root.join("diskstats"), "").unwrap();
+        fs::write(proc_root.join("net/dev"), "").unwrap();
+        let mut frames = b"garbage".to_vec();
+        frames.extend(crate::monitor::encode_frame("LINUX1", 2_000_000).unwrap());
+        frames.extend([0, 1, 2, 3]);
+        fs::write(root.join("frames.bin"), &frames).unwrap();
+        let snapshot = collect(&Paths {
+            sysinfo: root.join("missing-sysinfo"),
+            proc_root,
+            hypfs: root.join("missing-hypfs"),
+            monitor_file: None,
+            monitor_frames: Some(root.join("frames.bin")),
+            host_name: String::new(),
+            system_name: String::new(),
+            guest_name: String::new(),
+            arch: "s390x".to_string(),
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&root);
+        let monitor = snapshot
+            .points
+            .iter()
+            .find(|point| point.name == MONITOR_GUEST_CPU_TIME)
+            .unwrap();
+        assert_eq!(monitor.value, 2.0);
+        assert_eq!(
+            monitor.attributes,
+            vec![("zvm.guest.id".to_string(), "LINUX1".to_string())]
+        );
     }
 
     #[test]
