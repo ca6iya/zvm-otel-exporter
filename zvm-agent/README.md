@@ -61,7 +61,11 @@ The monitor fixture is one `USERID MICROSECONDS` pair per line. `#` starts a com
 
 `--temporality cumulative` is the default. `delta` exports the increase since the previous sample for counters and for the two latency histograms. Histogram bounds are explicit, in seconds: 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, and 5.
 
-`--config` is a `key = value` file. `SIGHUP` reads it again and applies `endpoint`, `batch_size`, `flush_interval_ms`, `temporality`, and `domains` together. A file that does not parse leaves the previous settings in place. Batches already in the queue stay there, including when the new batch size is smaller, and `/healthz` is not restarted. See `fixtures/reload.conf`.
+`--config` is a `key = value` file. `SIGHUP` reads it again and applies `endpoint`, `batch_size`, `flush_interval_ms`, `temporality`, `domains`, `timeout_ms`, `ca_file`, and `header.Name` together. A file that does not parse leaves the previous settings in place. Batches already in the queue stay there, including when the new batch size is smaller, and `/healthz` is not restarted. A POST that has started keeps the headers and timeout copied at its start. See `fixtures/reload.conf`.
+
+`header.Authorization = bearer-env:ZVM_AGENT_OTLP_TOKEN` reads that variable when the request is sent. `env:NAME` sends the variable as the whole value. `headers =` with an empty value clears the list. `ca_file` is a PEM bundle for `https://` endpoints. With no bundle, the process uses the system trust store. `timeout_ms` is the per-request budget.
+
+`--replay FILE` reads a binary capture of synthetic frames and exports one snapshot unless `--interval` is set. `--generate-frames FILE` writes a deterministic capture of the system, processor, storage, user, and DASD domains. `--seed` defaults to 1. Neither command opens `/dev/monreader`.
 
 OTLP batches are kept in a bounded queue (`--queue-size`, default 8). A full queue drops the oldest batch. A collector that resets or refuses the connection is retried with exponential backoff (`--backoff-initial-ms`, `--backoff-max-ms`). `SIGTERM` and `SIGINT` flush the queue before exit (`--flush-timeout`, default 10 seconds). Samples that could not be delivered are counted and the one-shot path exits non-zero.
 

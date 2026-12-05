@@ -11,7 +11,7 @@ import time
 
 from zvm_otel_exporter.batch import ExporterStats
 from zvm_otel_exporter.collector import Collector
-from zvm_otel_exporter.config import Config
+from zvm_otel_exporter.config import Config, ConfigError, load_config
 from zvm_otel_exporter.events import emit_log_records
 from zvm_otel_exporter.feilong import FeilongClient
 from zvm_otel_exporter.otel import SnapshotStore, start_logs, start_otel
@@ -22,9 +22,11 @@ log = logging.getLogger(__name__)
 
 
 class ExporterApp:
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, args: object | None = None) -> None:
         self.config = config
+        self._args = args
         self.stop = threading.Event()
+        self.reload = threading.Event()
         self.store = SnapshotStore()
         self.stats = ExporterStats()
         self.client = FeilongClient(config.feilong, config.secrets())
@@ -69,7 +71,41 @@ class ExporterApp:
 
     def wait(self) -> None:
         while not self.stop.is_set():
-            self.stop.wait(0.5)
+            if self.reload.is_set():
+                self.reload.clear()
+                self.reload_config()
+            self.stop.wait(0.2)
+
+    def reload_config(self) -> None:
+        """Re-read OTLP headers, timeout, and CA without touching the queue."""
+
+        path = getattr(self._args, "config", None) if self._args is not None else None
+        if not path:
+            log.info("SIGHUP ignored; pass --config to enable reload")
+            return
+        try:
+            loaded = load_config(self._args)
+        except ConfigError as exc:
+            log.error("config reload failed: %s", exc)
+            return
+        if self._otel is not None:
+            try:
+                self._otel.apply(loaded.otlp)
+            except ConfigError as exc:
+                log.error("config reload failed: %s", exc)
+                return
+        if self._logs is not None:
+            try:
+                self._logs.apply(loaded.otlp)
+            except ConfigError as exc:
+                log.error("config reload failed: %s", exc)
+                return
+        log.info(
+            "reloaded OTLP config timeout=%s headers=%s ca=%s",
+            loaded.otlp.timeout,
+            len(loaded.otlp.headers),
+            "set" if loaded.otlp.ca_file else "unset",
+        )
 
     def run_once(self) -> int:
         """Collect once, flush OTLP, and write Prometheus text to stdout."""

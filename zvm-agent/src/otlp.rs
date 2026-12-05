@@ -2,16 +2,148 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! OTLP/HTTP JSON metrics. Cumulative sums and gauges, no trace or log payload.
-//! HTTPS is left to a local collector. This client speaks plain HTTP so the
-//! process has no TLS stack and no token handling.
+//!
+//! `http://` is plain TCP. `https://` uses the system TLS stack. A `ca_file`
+//! adds those certificates to the trust set. Header values are either literals
+//! or references to environment variables, resolved when the request is sent.
+//! The token is not written into the config file and is not included in error text.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
+use std::net::ToSocketAddrs;
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::histogram::{HistogramSeries, Temporality};
 use crate::snapshot::{Kind, Point, Snapshot};
+
+/// One header. `env:NAME` and `bearer-env:NAME` are read from the environment
+/// on each export so a reload can point at a different variable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub name: String,
+    source: HeaderSource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HeaderSource {
+    Literal(String),
+    Env(String),
+    BearerEnv(String),
+}
+
+impl Header {
+    pub fn parse(name: &str, value: &str) -> Result<Self> {
+        let name = name.trim();
+        if !valid_header_name(name) {
+            return Err(Error::new("OTLP header name is invalid"));
+        }
+        let value = value.trim();
+        let source = if let Some(var) = value.strip_prefix("bearer-env:") {
+            check_env_name(var)?;
+            HeaderSource::BearerEnv(var.to_string())
+        } else if let Some(var) = value.strip_prefix("env:") {
+            check_env_name(var)?;
+            HeaderSource::Env(var.to_string())
+        } else if value_bytes_ok(value) {
+            HeaderSource::Literal(value.to_string())
+        } else {
+            return Err(Error::new("OTLP header value is invalid"));
+        };
+        Ok(Self {
+            name: name.to_string(),
+            source,
+        })
+    }
+
+    fn resolve(&self) -> Result<(String, String)> {
+        let value = match &self.source {
+            HeaderSource::Literal(value) => value.clone(),
+            HeaderSource::Env(var) => env_value(var)?,
+            HeaderSource::BearerEnv(var) => format!("Bearer {}", env_value(var)?),
+        };
+        if !value_bytes_ok(&value) {
+            return Err(Error::new(format!(
+                "OTLP header {} resolved to an invalid value",
+                self.name
+            )));
+        }
+        Ok((self.name.clone(), value))
+    }
+}
+
+fn valid_header_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        && !name.eq_ignore_ascii_case("host")
+        && !name.eq_ignore_ascii_case("content-length")
+        && !name.eq_ignore_ascii_case("content-type")
+        && !name.eq_ignore_ascii_case("connection")
+        && !name.eq_ignore_ascii_case("transfer-encoding")
+}
+
+fn check_env_name(name: &str) -> Result<()> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return Err(Error::new("OTLP header environment variable name is empty"));
+    };
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        || name.len() > 128
+    {
+        return Err(Error::new(
+            "OTLP header environment variable name is invalid",
+        ));
+    }
+    Ok(())
+}
+
+fn value_bytes_ok(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 4096
+        && !value
+            .bytes()
+            .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+}
+
+fn env_value(name: &str) -> Result<String> {
+    match std::env::var(name) {
+        Ok(value) if !value.is_empty() => Ok(value),
+        _ => Err(Error::new(format!(
+            "OTLP header requires {name} in the environment"
+        ))),
+    }
+}
+
+fn resolve_headers(headers: &[Header]) -> Result<Vec<(String, String)>> {
+    let mut resolved: Vec<(String, String)> = Vec::with_capacity(headers.len());
+    for header in headers {
+        let (name, value) = header.resolve()?;
+        if resolved
+            .iter()
+            .any(|(seen, _)| seen.eq_ignore_ascii_case(&name))
+        {
+            return Err(Error::new(format!("OTLP header {name} is repeated")));
+        }
+        resolved.push((name, value));
+    }
+    Ok(resolved)
+}
+
+/// Settings for one POST. Clone this before a request so a later reload cannot
+/// change the headers or the timeout of a call that has already started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportTarget {
+    pub endpoint: String,
+    pub timeout: Duration,
+    pub headers: Vec<Header>,
+    pub ca_file: Option<String>,
+}
 
 pub fn metrics_json(snapshot: &Snapshot, now_ns: u64, temporality: Temporality) -> String {
     let mut metrics = String::new();
@@ -48,37 +180,66 @@ pub fn metrics_json(snapshot: &Snapshot, now_ns: u64, temporality: Temporality) 
 }
 
 pub fn post_metrics(endpoint: &str, body: &str, timeout: Duration) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    if timeout.is_zero() {
+    post_export(
+        &ExportTarget {
+            endpoint: endpoint.to_string(),
+            timeout,
+            headers: Vec::new(),
+            ca_file: None,
+        },
+        body,
+    )
+}
+
+pub fn post_export(target: &ExportTarget, body: &str) -> Result<()> {
+    let deadline = Instant::now() + target.timeout;
+    if target.timeout.is_zero() {
         return Err(Error::new("OTLP export timed out"));
     }
-    let url = parse_http(endpoint)?;
+    let headers = resolve_headers(&target.headers)?;
+    let url = parse_http(&target.endpoint)?;
     let mut stream = connect_timeout(
         &url.host,
         url.port,
         deadline.saturating_duration_since(Instant::now()),
     )?;
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}",
-        path = url.path,
-        host = url.host,
-        port = url.port,
-        len = body.len(),
-        body = body,
-    );
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(Error::new("OTLP export timed out"));
     }
     stream
+        .set_read_timeout(Some(remaining))
+        .map_err(|_| Error::new("cannot set read timeout"))?;
+    stream
         .set_write_timeout(Some(remaining))
         .map_err(|_| Error::new("cannot set write timeout"))?;
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|_| Error::new("cannot write OTLP request"))?;
+    let request = request_bytes(&url, body, &headers);
+    if url.https {
+        let mut tls = tls_wrap(&url.host, stream, target.ca_file.as_deref())?;
+        tls.write_all(&request).map_err(map_write_error(true))?;
+        let response = read_response(&mut tls, deadline)?;
+        return accept_response(&response);
+    }
+    stream.write_all(&request).map_err(map_write_error(false))?;
     let response = read_response(&mut stream, deadline)?;
+    accept_response(&response)
+}
+
+fn map_write_error(https: bool) -> impl Fn(std::io::Error) -> Error {
+    move |err| {
+        if err.kind() == ErrorKind::TimedOut || err.kind() == ErrorKind::WouldBlock {
+            Error::new("OTLP export timed out")
+        } else if https {
+            Error::new("OTLP TLS handshake failed")
+        } else {
+            Error::new("cannot write OTLP request")
+        }
+    }
+}
+
+fn accept_response(response: &[u8]) -> Result<()> {
     let truncated = response.len() == RESPONSE_CAP as usize;
-    let response = String::from_utf8_lossy(&response);
+    let response = String::from_utf8_lossy(response);
     let status = response.split_whitespace().nth(1).unwrap_or("0");
     if !status.starts_with('2') {
         let message = format!("OTLP export returned HTTP {status}");
@@ -94,7 +255,84 @@ pub fn post_metrics(endpoint: &str, body: &str, timeout: Duration) -> Result<()>
     Ok(())
 }
 
-fn read_response(stream: &mut std::net::TcpStream, deadline: Instant) -> Result<Vec<u8>> {
+fn request_bytes(url: &HttpUrl, body: &str, headers: &[(String, String)]) -> Vec<u8> {
+    let mut head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n",
+        path = url.path,
+        host = url.host,
+        port = url.port,
+        len = body.len(),
+    );
+    for (name, value) in headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    let mut bytes = head.into_bytes();
+    bytes.extend_from_slice(body.as_bytes());
+    bytes
+}
+
+fn tls_wrap(
+    host: &str,
+    tcp: TcpStream,
+    ca_file: Option<&str>,
+) -> Result<native_tls::TlsStream<TcpStream>> {
+    let mut builder = native_tls::TlsConnector::builder();
+    if let Some(path) = ca_file {
+        let pem = std::fs::read_to_string(path)
+            .map_err(|_| Error::new(format!("cannot read CA bundle {path}")))?;
+        let mut added = 0_usize;
+        for block in pem_certificates(&pem) {
+            let cert = native_tls::Certificate::from_pem(block.as_bytes())
+                .map_err(|_| Error::new(format!("CA bundle {path} is not valid PEM")))?;
+            builder.add_root_certificate(cert);
+            added += 1;
+            if added > 64 {
+                return Err(Error::new(format!(
+                    "CA bundle {path} has too many certificates"
+                )));
+            }
+        }
+        if added == 0 {
+            return Err(Error::new(format!("CA bundle {path} has no certificates")));
+        }
+    }
+    let connector = builder
+        .build()
+        .map_err(|_| Error::new("OTLP TLS configuration is invalid"))?;
+    connector
+        .connect(host, tcp)
+        .map_err(|_| Error::new("OTLP TLS handshake failed"))
+}
+
+fn pem_certificates(pem: &str) -> Vec<String> {
+    let mut certs = Vec::new();
+    let mut current = String::new();
+    let mut inside = false;
+    for line in pem.lines() {
+        if line.contains("BEGIN CERTIFICATE") {
+            inside = true;
+            current = String::new();
+            current.push_str(line);
+            current.push('\n');
+            continue;
+        }
+        if inside {
+            current.push_str(line);
+            current.push('\n');
+            if line.contains("END CERTIFICATE") {
+                certs.push(std::mem::take(&mut current));
+                inside = false;
+            }
+        }
+    }
+    certs
+}
+
+fn read_response(stream: &mut dyn Read, deadline: Instant) -> Result<Vec<u8>> {
     let mut response = Vec::new();
     let mut buf = [0_u8; 1024];
     loop {
@@ -102,9 +340,6 @@ fn read_response(stream: &mut std::net::TcpStream, deadline: Instant) -> Result<
         if remaining.is_zero() {
             return Err(Error::new("OTLP export timed out"));
         }
-        stream
-            .set_read_timeout(Some(remaining))
-            .map_err(|_| Error::new("cannot set read timeout"))?;
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -118,6 +353,7 @@ fn read_response(stream: &mut std::net::TcpStream, deadline: Instant) -> Result<
                     break;
                 }
             }
+            Err(err) if err.kind() == ErrorKind::UnexpectedEof => break,
             Err(err)
                 if err.kind() == ErrorKind::TimedOut || err.kind() == ErrorKind::WouldBlock =>
             {
@@ -185,6 +421,7 @@ struct HttpUrl {
     host: String,
     port: u16,
     path: String,
+    https: bool,
 }
 
 pub fn check_endpoint(endpoint: &str) -> Result<()> {
@@ -193,9 +430,13 @@ pub fn check_endpoint(endpoint: &str) -> Result<()> {
 }
 
 fn parse_http(endpoint: &str) -> Result<HttpUrl> {
-    let rest = endpoint
-        .strip_prefix("http://")
-        .ok_or_else(|| Error::new("OTLP endpoint must be http://host:port"))?;
+    let (https, rest) = if let Some(rest) = endpoint.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = endpoint.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(Error::new("OTLP endpoint must be http:// or https://"));
+    };
     if rest.contains('@') {
         return Err(Error::new("OTLP endpoint must not include user info"));
     }
@@ -211,12 +452,17 @@ fn parse_http(endpoint: &str) -> Result<HttpUrl> {
             .map_err(|_| Error::new("OTLP port is not a number"))?;
         (host.to_string(), port)
     } else {
-        (authority.to_string(), 4318)
+        (authority.to_string(), if https { 443 } else { 4318 })
     };
     if host.is_empty() || host.contains('/') {
         return Err(Error::new("OTLP endpoint is missing a host"));
     }
-    Ok(HttpUrl { host, port, path })
+    Ok(HttpUrl {
+        host,
+        port,
+        path,
+        https,
+    })
 }
 
 fn metric_json(points: &[Point], now_ns: u64, temporality: Temporality) -> String {
@@ -331,6 +577,9 @@ fn format_double(value: f64) -> String {
 mod tests {
     use super::*;
     use crate::contract::{LINUX_CPU_TIME, MONITOR_GUEST_CPU_TIME};
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
     use crate::histogram::{Histogram, Temporality};
     use crate::snapshot::{Kind, Point, Snapshot};
     use std::io::{Read, Write};
@@ -449,6 +698,191 @@ mod tests {
         assert!(delta.contains("\"sum\":{\"aggregationTemporality\":1"));
         assert!(delta.contains("\"histogram\":{\"aggregationTemporality\":2"));
         assert!(check_endpoint("http://127.0.0.1:4318/v1/metrics").is_ok());
+        assert!(check_endpoint("https://127.0.0.1:4318/v1/metrics").is_ok());
         assert!(check_endpoint("http://user:pass@127.0.0.1:4318").is_err());
+    }
+
+    #[test]
+    fn bearer_header_is_read_from_the_environment_at_export() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0_u8; 2048];
+            loop {
+                match socket.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                }
+                if got.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            String::from_utf8_lossy(&got).into_owned()
+        });
+        std::env::set_var("ZVM_AGENT_OTLP_TOKEN", "unit-test-token");
+        let header = Header::parse("Authorization", "bearer-env:ZVM_AGENT_OTLP_TOKEN").unwrap();
+        post_export(
+            &ExportTarget {
+                endpoint: format!("http://127.0.0.1:{port}/v1/metrics"),
+                timeout: Duration::from_secs(2),
+                headers: vec![header],
+                ca_file: None,
+            },
+            "{}",
+        )
+        .unwrap();
+        std::env::remove_var("ZVM_AGENT_OTLP_TOKEN");
+        let text = handle.join().unwrap();
+        assert!(text.contains("Authorization: Bearer unit-test-token\r\n"));
+        assert!(!text.contains("bearer-env:"));
+    }
+
+    #[test]
+    fn a_missing_token_does_not_open_a_connection() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("ZVM_AGENT_OTLP_TOKEN");
+        let err = post_export(
+            &ExportTarget {
+                endpoint: "http://127.0.0.1:1/v1/metrics".to_string(),
+                timeout: Duration::from_secs(2),
+                headers: vec![
+                    Header::parse("Authorization", "bearer-env:ZVM_AGENT_OTLP_TOKEN").unwrap(),
+                ],
+                ca_file: None,
+            },
+            "{}",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ZVM_AGENT_OTLP_TOKEN"));
+        assert!(!err.to_string().contains("Bearer"));
+    }
+
+    #[test]
+    fn https_uses_the_configured_ca_bundle() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "zvm-agent-ca-{}-{}",
+            std::process::id(),
+            port_salt()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        let pfx = dir.join("identity.p12");
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                key.to_str().unwrap(),
+                "-out",
+                cert.to_str().unwrap(),
+                "-days",
+                "1",
+                "-nodes",
+                "-subj",
+                "/CN=localhost",
+                "-addext",
+                "subjectAltName=DNS:localhost",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = std::process::Command::new("openssl")
+            .args([
+                "pkcs12",
+                "-export",
+                "-out",
+                pfx.to_str().unwrap(),
+                "-inkey",
+                key.to_str().unwrap(),
+                "-in",
+                cert.to_str().unwrap(),
+                "-passout",
+                "pass:changeit",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let identity =
+            native_tls::Identity::from_pkcs12(&std::fs::read(&pfx).unwrap(), "changeit").unwrap();
+        let acceptor = native_tls::TlsAcceptor::new(identity).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((tcp, _)) = listener.accept() else {
+                    break;
+                };
+                tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                tcp.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+                let Ok(mut stream) = acceptor.accept(tcp) else {
+                    let _ = tx.send(String::new());
+                    continue;
+                };
+                let mut got = Vec::new();
+                let mut buf = [0_u8; 2048];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => got.extend_from_slice(&buf[..n]),
+                    }
+                    if got.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = tx.send(String::from_utf8_lossy(&got).into_owned());
+            }
+        });
+
+        std::env::set_var("ZVM_AGENT_OTLP_TOKEN", "unit-test-token");
+        post_export(
+            &ExportTarget {
+                endpoint: format!("https://localhost:{port}/v1/metrics"),
+                timeout: Duration::from_secs(3),
+                headers: vec![
+                    Header::parse("Authorization", "bearer-env:ZVM_AGENT_OTLP_TOKEN").unwrap(),
+                ],
+                ca_file: Some(cert.to_string_lossy().into_owned()),
+            },
+            "{}",
+        )
+        .unwrap();
+        std::env::remove_var("ZVM_AGENT_OTLP_TOKEN");
+        let text = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(text.contains("Authorization: Bearer unit-test-token"));
+        let wrong = post_export(
+            &ExportTarget {
+                endpoint: format!("https://localhost:{port}/v1/metrics"),
+                timeout: Duration::from_secs(3),
+                headers: Vec::new(),
+                ca_file: None,
+            },
+            "{}",
+        );
+        assert!(wrong.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn port_salt() -> u16 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.subsec_nanos() as u16)
+            .unwrap_or(1)
     }
 }
