@@ -119,10 +119,16 @@ pub fn parse_frames(bytes: &[u8]) -> FrameParse {
         if frame_header(&bytes[index..index + FRAME_LEN]) {
             in_junk = false;
             match decode_frame(&bytes[index..index + FRAME_LEN]) {
-                Some(guest) => guests.push(guest),
-                None => skipped = skipped.saturating_add(1),
+                Some(guest) => {
+                    guests.push(guest);
+                    index += FRAME_LEN;
+                }
+                None => {
+                    skipped = skipped.saturating_add(1);
+                    in_junk = true;
+                    index += 1;
+                }
             }
-            index += FRAME_LEN;
             continue;
         }
         if !in_junk {
@@ -228,6 +234,18 @@ mod tests {
         assert_eq!(parsed.guests[1].id, "#SYS");
         assert_eq!(parsed.guests[1].cpu_time_seconds, 0.5);
         assert!(parsed.skipped >= 3);
+    }
+
+    #[test]
+    fn a_header_prefix_does_not_hide_the_following_frame() {
+        let good = encode_frame("LINUX1", 1_500_000).unwrap();
+        let mut raw = good[..8].to_vec();
+        raw.extend_from_slice(&good);
+        let parsed = parse_frames(&raw);
+        assert_eq!(parsed.guests.len(), 1);
+        assert_eq!(parsed.guests[0].id, "LINUX1");
+        assert_eq!(parsed.guests[0].cpu_time_seconds, 1.5);
+        assert!(parsed.skipped >= 1);
     }
 
     #[test]

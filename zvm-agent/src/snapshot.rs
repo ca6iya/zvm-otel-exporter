@@ -252,12 +252,11 @@ pub fn collect(paths: &Paths) -> Result<Snapshot> {
 
     if let Some(path) = &paths.monitor_file {
         let text = String::from_utf8_lossy(&monitor_bytes(path)?).into_owned();
-        for guest in monitor::parse_fixture(&text)? {
-            points.push(monitor_point(
-                guest,
-                "Cumulative virtual CPU seconds from the monitor fixture.",
-            ));
-        }
+        push_monitor_guests(
+            &mut points,
+            monitor::parse_fixture(&text)?,
+            "Cumulative virtual CPU seconds from the monitor fixture.",
+        );
     }
 
     if let Some(path) = &paths.monitor_frames {
@@ -269,12 +268,11 @@ pub fn collect(paths: &Paths) -> Result<Snapshot> {
                 path.display()
             );
         }
-        for guest in parsed.guests {
-            points.push(monitor_point(
-                guest,
-                "Cumulative virtual CPU seconds recovered from a synthetic monitor frame.",
-            ));
-        }
+        push_monitor_guests(
+            &mut points,
+            parsed.guests,
+            "Cumulative virtual CPU seconds recovered from a synthetic monitor frame.",
+        );
     }
 
     points.retain(|point| contract::emits(point.name));
@@ -291,6 +289,31 @@ pub fn unix_nanos() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos() as u64)
         .unwrap_or(0)
+}
+
+fn push_monitor_guests(
+    points: &mut Vec<Point>,
+    guests: Vec<monitor::MonitorGuest>,
+    description: &'static str,
+) {
+    let mut values = std::collections::BTreeMap::<String, f64>::new();
+    let mut order = Vec::<String>::new();
+    for guest in guests {
+        if !values.contains_key(&guest.id) {
+            order.push(guest.id.clone());
+        }
+        values.insert(guest.id, guest.cpu_time_seconds);
+    }
+    for id in order {
+        let value = values.remove(&id).unwrap_or(0.0);
+        points.push(monitor_point(
+            monitor::MonitorGuest {
+                id,
+                cpu_time_seconds: value,
+            },
+            description,
+        ));
+    }
 }
 
 fn monitor_point(guest: monitor::MonitorGuest, description: &'static str) -> Point {
@@ -625,6 +648,7 @@ mod tests {
         let mut frames = b"garbage".to_vec();
         frames.extend(crate::monitor::encode_frame("LINUX1", 2_000_000).unwrap());
         frames.extend([0, 1, 2, 3]);
+        frames.extend(crate::monitor::encode_frame("LINUX1", 4_000_000).unwrap());
         fs::write(root.join("frames.bin"), &frames).unwrap();
         let snapshot = collect(&Paths {
             sysinfo: root.join("missing-sysinfo"),
@@ -644,7 +668,15 @@ mod tests {
             .iter()
             .find(|point| point.name == MONITOR_GUEST_CPU_TIME)
             .unwrap();
-        assert_eq!(monitor.value, 2.0);
+        assert_eq!(monitor.value, 4.0);
+        assert_eq!(
+            snapshot
+                .points
+                .iter()
+                .filter(|point| point.name == MONITOR_GUEST_CPU_TIME)
+                .count(),
+            1
+        );
         assert_eq!(
             monitor.attributes,
             vec![("zvm.guest.id".to_string(), "LINUX1".to_string())]

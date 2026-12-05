@@ -85,13 +85,25 @@ fn recovered_frames_survive_overflow_and_a_collector_reset() {
             .unwrap();
         let mut got = Vec::new();
         let mut buf = [0_u8; 4096];
+        let mut header_end = None;
+        let mut content_length = 0usize;
         loop {
             match second.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     got.extend_from_slice(&buf[..n]);
-                    if got.windows(4).any(|window| window == b"\r\n\r\n") {
-                        break;
+                    if header_end.is_none() {
+                        if let Some(offset) =
+                            got.windows(4).position(|window| window == b"\r\n\r\n")
+                        {
+                            header_end = Some(offset + 4);
+                            content_length = content_length_of(&got[..offset]);
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if got.len() >= end + content_length {
+                            break;
+                        }
                     }
                 }
             }
@@ -133,4 +145,17 @@ fn recovered_frames_survive_overflow_and_a_collector_reset() {
     assert!(received.contains("LINUX2"));
     assert!(received.contains("zvm.monitor.guest.cpu.time"));
     assert!(!received.contains("stale-monitor"));
+}
+
+fn content_length_of(headers: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(headers);
+    for line in text.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            return value.trim().parse().unwrap_or(0);
+        }
+    }
+    0
 }

@@ -114,11 +114,13 @@ impl Backoff {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExportProgress {
     pub exported: u64,
+    pub dropped: u64,
     pub failed: bool,
 }
 
 /// Send queued batches until the queue is empty, `stop` is true, `deadline`
-/// passes, or a send fails. A failed batch stays at the front.
+/// passes, or a retryable send fails. A retryable failure leaves that batch
+/// at the front. A partial success or other final response removes the batch.
 pub fn export_queued(
     ring: &mut Ring,
     mut send: impl FnMut(&str) -> Result<()>,
@@ -126,6 +128,7 @@ pub fn export_queued(
     deadline: Instant,
 ) -> ExportProgress {
     let mut exported: u64 = 0;
+    let mut dropped: u64 = 0;
     while !stop() && Instant::now() < deadline {
         let Some(batch) = ring.front() else {
             break;
@@ -137,16 +140,28 @@ pub fn export_queued(
                 ring.pop();
                 exported = exported.saturating_add(samples);
             }
-            Err(_) => {
+            Err(err) if err.retryable() => {
                 return ExportProgress {
                     exported,
+                    dropped,
                     failed: true,
                 };
+            }
+            Err(err) => {
+                ring.pop();
+                let rejected = if err.rejected() > 0 {
+                    err.rejected().min(samples)
+                } else {
+                    samples
+                };
+                dropped = dropped.saturating_add(rejected);
+                exported = exported.saturating_add(samples.saturating_sub(rejected));
             }
         }
     }
     ExportProgress {
         exported,
+        dropped,
         failed: false,
     }
 }
@@ -246,7 +261,31 @@ mod tests {
         );
         assert!(!progress.failed);
         assert_eq!(progress.exported, 2);
+        assert_eq!(progress.dropped, 0);
         assert!(ring.is_empty());
         assert_eq!(seen.len(), 3);
+    }
+
+    #[test]
+    fn partial_success_is_not_retried() {
+        let mut ring = Ring::new(2);
+        ring.push(batch("partial", 4));
+        ring.push(batch("next", 1));
+        let progress = export_queued(
+            &mut ring,
+            |body| {
+                if body == "partial" {
+                    Err(Error::partial(1))
+                } else {
+                    Ok(())
+                }
+            },
+            || false,
+            Instant::now() + Duration::from_secs(1),
+        );
+        assert!(!progress.failed);
+        assert_eq!(progress.exported, 4);
+        assert_eq!(progress.dropped, 1);
+        assert!(ring.is_empty());
     }
 }

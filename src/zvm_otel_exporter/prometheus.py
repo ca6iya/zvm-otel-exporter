@@ -52,11 +52,8 @@ def render_prometheus(snapshot: Snapshot, stats: ExporterStats | None = None) ->
 
 
 def render_internal(stats: ExporterStats) -> bytes:
-    duration, exported, dropped, depth = stats.snapshot()
+    _duration, exported, dropped, depth = stats.snapshot()
     text = (
-        "# HELP zvm_exporter_scrape_duration_seconds Seconds spent collecting the latest scrape.\n"
-        "# TYPE zvm_exporter_scrape_duration_seconds gauge\n"
-        f"zvm_exporter_scrape_duration_seconds {duration:.6f}\n"
         "# HELP zvm_exporter_samples_exported_total Samples the OTLP collector accepted.\n"
         "# TYPE zvm_exporter_samples_exported_total counter\n"
         f"zvm_exporter_samples_exported_total {exported:.1f}\n"

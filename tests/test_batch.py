@@ -64,6 +64,48 @@ def test_backoff_doubles_and_resets() -> None:
     assert backoff.failure() == pytest.approx(0.05)
 
 
+def test_scrape_duration_is_only_the_catalog_series() -> None:
+    from zvm_otel_exporter.models import Sample, Snapshot
+    from zvm_otel_exporter.prometheus import render_prometheus
+
+    stats = ExporterStats()
+    stats.set_scrape_duration(1.5)
+    snapshot = Snapshot(
+        samples=(Sample("zvm.exporter.scrape.duration", 0.25, {}),),
+        up=True,
+        stale=False,
+        scraped_at=1,
+    )
+    text = render_prometheus(snapshot, stats).decode()
+    assert text.count("# TYPE zvm_exporter_scrape_duration_seconds") == 1
+    assert "zvm_exporter_scrape_duration_seconds" in text
+    assert "zvm_exporter_samples_exported_total" in text
+
+
+def test_in_flight_batch_does_not_let_the_queue_grow() -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    def send(_payload: object) -> None:
+        started.set()
+        assert release.wait(2)
+
+    stats = ExporterStats()
+    queue = RetryQueue(capacity=1, send=send, stats=stats, initial=0.01, maximum=0.04)
+    queue.start()
+    try:
+        assert queue.push("active", 3) == 0
+        assert started.wait(2)
+        assert queue.push("extra", 5) == 5
+        _duration, exported, dropped, depth = stats.snapshot()
+        assert exported == 0
+        assert dropped == 5
+        assert depth == 1
+    finally:
+        release.set()
+        queue.shutdown(budget_s=1)
+
+
 def test_queue_drops_the_oldest_batch_when_full() -> None:
     stats = ExporterStats()
     queue = RetryQueue(
@@ -229,7 +271,7 @@ def test_healthz_and_internal_metrics() -> None:
         health = urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz").read()
         assert health == b"ok\n"
         body = urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics").read().decode()
-        assert "zvm_exporter_scrape_duration_seconds 0.250000" in body
+        assert body.count("# TYPE zvm_exporter_scrape_duration_seconds") == 0
         assert "zvm_exporter_samples_exported_total 3.0" in body
         assert "zvm_exporter_samples_dropped_total 1.0" in body
         assert "zvm_exporter_buffer_depth 2.0" in body
@@ -358,6 +400,13 @@ def test_queue_size_is_bounded(tmp_path: Path) -> None:
     assert config.otlp.queue_size == 4
     assert config.otlp.backoff_initial == 0.5
     assert config.otlp.backoff_max == 2.0
+    path.write_text(
+        "feilong:\n  url: https://feilong.example\n  admin_token: token-value\n"
+        "otlp:\n  enabled: true\n  endpoint: http://127.0.0.1:4317\n  backoff_initial: .inf\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="finite"):
+        load_config(Namespace(config=str(path)), environ={})
 
 
 def test_health_stays_a_json_document() -> None:

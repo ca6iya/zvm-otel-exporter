@@ -127,6 +127,10 @@ class RetryQueue:
 
         with self._cv:
             dropped = self._make_room()
+            if len(self._queue) >= self._capacity:
+                self._stats.add_dropped(samples)
+                self._stats.set_depth(len(self._queue))
+                return dropped + samples
             self._seq += 1
             self._queue.append(_Pending(payload, samples, self._seq))
             self._stats.set_depth(len(self._queue))

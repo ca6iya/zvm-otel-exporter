@@ -10,7 +10,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 
@@ -137,11 +137,10 @@ fn serve_loop(listener: TcpListener, stats: Arc<Stats>, stop: Arc<std::sync::ato
 }
 
 fn handle(mut stream: TcpStream, stats: &Stats) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-    let mut buf = [0_u8; 1024];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    let text = String::from_utf8_lossy(&buf[..n]);
+    let Some(text) = read_request_line(&mut stream) else {
+        return;
+    };
     let path = text
         .split_whitespace()
         .nth(1)
@@ -164,6 +163,34 @@ fn handle(mut stream: TcpStream, stats: &Stats) {
             "not found\n",
         ),
     }
+}
+
+fn read_request_line(stream: &mut TcpStream) -> Option<String> {
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let mut buf = Vec::new();
+    let mut tmp = [0_u8; 256];
+    while buf.len() < 1024 && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = 1024 - buf.len();
+                buf.extend_from_slice(&tmp[..n.min(room)]);
+                if buf.windows(2).any(|window| window == b"\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if !buf.windows(2).any(|window| window == b"\r\n") {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn respond(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {

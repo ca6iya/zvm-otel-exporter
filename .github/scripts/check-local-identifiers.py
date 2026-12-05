@@ -8,6 +8,7 @@ The needles are assembled at runtime so this file does not contain them.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 
@@ -23,12 +24,16 @@ NEEDLES = (
 )
 
 
+def _file_text(path: str) -> str:
+    return open(path, "rb").read().decode("utf-8", errors="replace")
+
+
 def main() -> int:
     listed = subprocess.check_output(["git", "ls-files", "-z"])
     paths = [path.decode() for path in listed.split(b"\0") if path]
     failed = False
     for path in paths:
-        text = open(path, "rb").read().decode("utf-8", errors="replace")
+        text = os.readlink(path) if os.path.islink(path) else _file_text(path)
         for needle in NEEDLES:
             if needle in text:
                 print(f"{path}: tracked file contains a local-only identifier", file=sys.stderr)

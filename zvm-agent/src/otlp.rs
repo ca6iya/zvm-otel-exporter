@@ -5,7 +5,7 @@
 //! HTTPS is left to a local collector. This client speaks plain HTTP so the
 //! process has no TLS stack and no token handling.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
@@ -37,14 +37,16 @@ pub fn metrics_json(snapshot: &Snapshot, now_ns: u64) -> String {
 }
 
 pub fn post_metrics(endpoint: &str, body: &str, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    if timeout.is_zero() {
+        return Err(Error::new("OTLP export timed out"));
+    }
     let url = parse_http(endpoint)?;
-    let mut stream = connect_timeout(&url.host, url.port, timeout)?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|_| Error::new("cannot set read timeout"))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|_| Error::new("cannot set write timeout"))?;
+    let mut stream = connect_timeout(
+        &url.host,
+        url.port,
+        deadline.saturating_duration_since(Instant::now()),
+    )?;
     let request = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}",
         path = url.path,
@@ -53,27 +55,67 @@ pub fn post_metrics(endpoint: &str, body: &str, timeout: Duration) -> Result<()>
         len = body.len(),
         body = body,
     );
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(Error::new("OTLP export timed out"));
+    }
+    stream
+        .set_write_timeout(Some(remaining))
+        .map_err(|_| Error::new("cannot set write timeout"))?;
     stream
         .write_all(request.as_bytes())
         .map_err(|_| Error::new("cannot write OTLP request"))?;
-    let mut response = Vec::new();
-    stream
-        .take(RESPONSE_CAP)
-        .read_to_end(&mut response)
-        .map_err(|_| Error::new("cannot read OTLP response"))?;
+    let response = read_response(&mut stream, deadline)?;
     let truncated = response.len() == RESPONSE_CAP as usize;
     let response = String::from_utf8_lossy(&response);
     let status = response.split_whitespace().nth(1).unwrap_or("0");
     if !status.starts_with('2') {
-        return Err(Error::new(format!("OTLP export returned HTTP {status}")));
+        let message = format!("OTLP export returned HTTP {status}");
+        if status == "429" || status.starts_with('5') || status == "0" {
+            return Err(Error::new(message));
+        }
+        return Err(Error::terminal(message));
     }
     let rejected = rejected_data_points(&response, truncated)?;
     if rejected > 0 {
-        return Err(Error::new(format!(
-            "OTLP export rejected {rejected} data points"
-        )));
+        return Err(Error::partial(rejected));
     }
     Ok(())
+}
+
+fn read_response(stream: &mut std::net::TcpStream, deadline: Instant) -> Result<Vec<u8>> {
+    let mut response = Vec::new();
+    let mut buf = [0_u8; 1024];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::new("OTLP export timed out"));
+        }
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|_| Error::new("cannot set read timeout"))?;
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = (RESPONSE_CAP as usize).saturating_sub(response.len());
+                if room == 0 {
+                    break;
+                }
+                let take = n.min(room);
+                response.extend_from_slice(&buf[..take]);
+                if response.len() == RESPONSE_CAP as usize {
+                    break;
+                }
+            }
+            Err(err)
+                if err.kind() == ErrorKind::TimedOut || err.kind() == ErrorKind::WouldBlock =>
+            {
+                return Err(Error::new("OTLP export timed out"));
+            }
+            Err(_) => return Err(Error::new("cannot read OTLP response")),
+        }
+    }
+    Ok(response)
 }
 
 const RESPONSE_CAP: u64 = 8192;
@@ -107,7 +149,7 @@ fn rejected_data_points(response: &str, truncated: bool) -> Result<u64> {
         .unwrap_or("");
     match rejected_count(body) {
         Some(count) => Ok(count),
-        None if truncated => Err(Error::new(
+        None if truncated => Err(Error::terminal(
             "OTLP response was truncated before rejectedDataPoints could be read",
         )),
         None => Ok(0),

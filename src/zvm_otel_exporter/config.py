@@ -260,10 +260,10 @@ def validate(config: Config) -> None:
             errors.append("OTLP timeout must be positive")
     if not 1 <= config.otlp.queue_size <= 1024:
         errors.append("OTLP queue size must be from 1 to 1024")
-    if config.otlp.backoff_initial <= 0:
-        errors.append("OTLP backoff initial must be positive")
-    if config.otlp.backoff_max < config.otlp.backoff_initial:
-        errors.append("OTLP backoff max must be at least the initial delay")
+    if not 0 < config.otlp.backoff_initial < float("inf"):
+        errors.append("OTLP backoff initial must be a positive finite number")
+    if not config.otlp.backoff_initial <= config.otlp.backoff_max < float("inf"):
+        errors.append("OTLP backoff max must be a finite number at least the initial delay")
     if config.events.max_per_cycle < 1 or config.events.max_per_cycle > 5000:
         errors.append("events max_per_cycle must be from 1 to 5000")
     if config.events.confirmations < 1 or config.events.confirmations > 5:

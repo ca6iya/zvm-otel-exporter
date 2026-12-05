@@ -205,7 +205,11 @@ fn run(args: Vec<String>) -> Result<()> {
                 }
             }
         }
-        let wake = next_scrape.min(next_export);
+        let wake = if endpoint.is_some() {
+            next_scrape.min(next_export)
+        } else {
+            next_scrape
+        };
         sleep_until(wake);
     }
     if let Some(endpoint) = &endpoint {
@@ -232,6 +236,7 @@ fn send_ready(ring: &mut Ring, endpoint: &str, post_timeout: Duration, stats: &S
         deadline,
     );
     stats.add_exported(progress.exported);
+    stats.add_dropped(progress.dropped);
     stats.set_depth(ring.len() as u64);
     progress.failed
 }
@@ -253,11 +258,18 @@ fn flush(
         }
         let progress = queue::export_queued(
             ring,
-            |body| otlp::post_metrics(endpoint, body, slice),
+            |body| {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(Error::new("flush deadline reached"));
+                }
+                otlp::post_metrics(endpoint, body, post_timeout.min(remaining))
+            },
             || false,
-            Instant::now() + slice,
+            deadline,
         );
         stats.add_exported(progress.exported);
+        stats.add_dropped(progress.dropped);
         stats.set_depth(ring.len() as u64);
         if ring.is_empty() {
             break;
