@@ -10,7 +10,21 @@ CPU seconds from different sources keep different names:
 | --- | --- | --- |
 | `zvm.linux.cpu.time` | `/proc/stat` | Time this Linux charged, including `cpu.state=steal` |
 | `zvm.linux.hypfs.guest.cpu.time` | hypfs `diag_2fc` `used_cpu` | Hypervisor CPU time for a guest this virtual machine may query |
-| `zvm.monitor.guest.cpu.time` | `--monitor-file` or `--monitor-frames` | Cumulative microseconds from a fixture or a synthetic frame, not from CP Monitor |
+| `zvm.monitor.guest.cpu.time` | `--monitor-file` or `--monitor-frames` | Cumulative microseconds from a fixture or a synthetic version 1 frame, not from CP Monitor |
+| `zvm.monitor.system.cpu.count` | `--monitor-frames` system domain | Logical CPU count |
+| `zvm.monitor.system.cpu.utilization` | `--monitor-frames` system domain | Utilization ratio |
+| `zvm.monitor.processor.utilization` | `--monitor-frames` processor domain | Per-processor ratio, label `zvm.processor.id` |
+| `zvm.monitor.paging.allocated` | `--monitor-frames` storage domain | Paging pages allocated |
+| `zvm.monitor.paging.used` | `--monitor-frames` storage domain | Paging pages in use |
+| `zvm.monitor.paging.rate` | `--monitor-frames` storage domain | Pages per second |
+| `zvm.monitor.paging.utilization` | `--monitor-frames` storage domain | Used divided by allocated |
+| `zvm.monitor.scheduler.queue.depth` | `--monitor-frames` user domain | `dispatch`, `eligible`, or `dormant` |
+| `zvm.monitor.user.queue.depth` | `--monitor-frames` user domain | Per-userid depth |
+| `zvm.monitor.dasd.io` | `--monitor-frames` DASD domain | I/O operations per second, label `zvm.device.id` |
+| `zvm.monitor.dasd.throughput` | `--monitor-frames` DASD domain | Bytes per second |
+| `zvm.monitor.dispatch.latency` | processor frames | Explicit-bucket histogram, seconds |
+| `zvm.agent.scrape.duration` | each snapshot | Explicit-bucket histogram, seconds |
+| `zvm.monitor.decode` | `--monitor-frames` | Counts for `skipped`, `truncated`, `unknown`, and `disabled` |
 | `zvm.guest.cpu.time` | Feilong, other process | Not emitted here |
 
 `zvm-agent contract` prints that split.
@@ -43,7 +57,11 @@ CPU counters from `/proc/stat` keep their absolute values. Their OTLP start time
 
 `--hypfs` defaults to `/sys/kernel/debug/s390_hypfs/diag_2fc`. The file is the kernel image of DIAGNOSE X'2FC': a 64-byte big-endian header, then `struct diag2fc_data` records (112 bytes in Linux 6.12). `used_cpu` is treated as microseconds. `guest_name` is IBM037. A record shorter than 112 bytes is rejected. A missing file is skipped.
 
-The monitor fixture is one `USERID MICROSECONDS` pair per line. `#` starts a comment. `--monitor-frames` is a file of 24-byte synthetic frames (length, magic `0xA7`, version, domain, record, microseconds, space-padded userid). A malformed frame is skipped and later intact frames are kept. Do not pass both monitor inputs. `--monreader` exits with an error. Nothing in this crate opens `/dev/monreader`.
+The monitor fixture is one `USERID MICROSECONDS` pair per line. `#` starts a comment. `--monitor-frames` reads synthetic frames, not IBM monitor records. Version 1 guest CPU frames are 24 bytes: length, magic `0xA7`, version, domain, record, microseconds, and a space-padded userid. Version 2 frames are length-prefixed and end with a checksum. The domains are system (`0x10`), processor (`0x11`), storage (`0x12`), user (`0x13`), and DASD (`0x14`). The byte layout is in [`schema/monitor_domains.json`](schema/monitor_domains.json). A truncated record, a checksum failure, or an unknown type increments `zvm.monitor.decode` and the scan continues, so a later intact frame is kept. `--domains` limits which domains are exported (`guest,system,processor,storage,user,dasd`, or `all`). Do not pass both monitor inputs. `--monreader` exits with an error. Nothing in this crate opens `/dev/monreader`.
+
+`--temporality cumulative` is the default. `delta` exports the increase since the previous sample for counters and for the two latency histograms. Histogram bounds are explicit, in seconds: 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, and 5.
+
+`--config` is a `key = value` file. `SIGHUP` reads it again and applies `endpoint`, `batch_size`, `flush_interval_ms`, `temporality`, and `domains` together. A file that does not parse leaves the previous settings in place. Batches already in the queue stay there, including when the new batch size is smaller, and `/healthz` is not restarted. See `fixtures/reload.conf`.
 
 OTLP batches are kept in a bounded queue (`--queue-size`, default 8). A full queue drops the oldest batch. A collector that resets or refuses the connection is retried with exponential backoff (`--backoff-initial-ms`, `--backoff-max-ms`). `SIGTERM` and `SIGINT` flush the queue before exit (`--flush-timeout`, default 10 seconds). Samples that could not be delivered are counted and the one-shot path exits non-zero.
 

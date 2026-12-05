@@ -10,9 +10,10 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+use crate::histogram::{HistogramSeries, Temporality};
 use crate::snapshot::{Kind, Point, Snapshot};
 
-pub fn metrics_json(snapshot: &Snapshot, now_ns: u64) -> String {
+pub fn metrics_json(snapshot: &Snapshot, now_ns: u64, temporality: Temporality) -> String {
     let mut metrics = String::new();
     let mut index = 0;
     while index < snapshot.points.len() {
@@ -25,8 +26,18 @@ pub fn metrics_json(snapshot: &Snapshot, now_ns: u64) -> String {
         if !metrics.is_empty() {
             metrics.push(',');
         }
-        metrics.push_str(&metric_json(&snapshot.points[index..end], now_ns));
+        metrics.push_str(&metric_json(
+            &snapshot.points[index..end],
+            now_ns,
+            temporality,
+        ));
         index = end;
+    }
+    for series in &snapshot.histograms {
+        if !metrics.is_empty() {
+            metrics.push(',');
+        }
+        metrics.push_str(&histogram_json(series, now_ns));
     }
     format!(
         "{{\"resourceMetrics\":[{{\"resource\":{{\"attributes\":[{attrs}]}},\"scopeMetrics\":[{{\"scope\":{{\"name\":\"zvm-agent\",\"version\":\"{version}\"}},\"metrics\":[{metrics}]}}]}}]}}",
@@ -176,6 +187,11 @@ struct HttpUrl {
     path: String,
 }
 
+pub fn check_endpoint(endpoint: &str) -> Result<()> {
+    let _ = parse_http(endpoint)?;
+    Ok(())
+}
+
 fn parse_http(endpoint: &str) -> Result<HttpUrl> {
     let rest = endpoint
         .strip_prefix("http://")
@@ -203,7 +219,7 @@ fn parse_http(endpoint: &str) -> Result<HttpUrl> {
     Ok(HttpUrl { host, port, path })
 }
 
-fn metric_json(points: &[Point], now_ns: u64) -> String {
+fn metric_json(points: &[Point], now_ns: u64, temporality: Temporality) -> String {
     let first = &points[0];
     let data_points: Vec<String> = points
         .iter()
@@ -211,7 +227,8 @@ fn metric_json(points: &[Point], now_ns: u64) -> String {
         .collect();
     let body = match first.kind {
         Kind::Counter => format!(
-            "\"sum\":{{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[{}]}}",
+            "\"sum\":{{\"aggregationTemporality\":{},\"isMonotonic\":true,\"dataPoints\":[{}]}}",
+            temporality.code(),
             data_points.join(",")
         ),
         Kind::Gauge => format!("\"gauge\":{{\"dataPoints\":[{}]}}", data_points.join(",")),
@@ -237,6 +254,39 @@ fn data_point(point: &Point, now_ns: u64) -> String {
         now = now_ns,
         value = format_double(point.value),
         start = start,
+    )
+}
+
+fn histogram_json(series: &HistogramSeries, now_ns: u64) -> String {
+    let counts = series
+        .bucket_counts
+        .iter()
+        .map(|count| format!("\"{count}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let bounds = series
+        .bounds
+        .iter()
+        .map(|bound| format_double(*bound))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut extra = String::new();
+    if let Some(min) = series.min {
+        extra.push_str(&format!(",\"min\":{}", format_double(min)));
+    }
+    if let Some(max) = series.max {
+        extra.push_str(&format!(",\"max\":{}", format_double(max)));
+    }
+    format!(
+        "{{\"name\":\"{name}\",\"description\":\"{description}\",\"unit\":\"{unit}\",\"histogram\":{{\"aggregationTemporality\":{temporality},\"dataPoints\":[{{\"attributes\":[],\"startTimeUnixNano\":\"{start}\",\"timeUnixNano\":\"{now}\",\"count\":\"{count}\",\"sum\":{sum},\"bucketCounts\":[{counts}],\"explicitBounds\":[{bounds}]{extra}}}]}}}}",
+        name = escape(series.name),
+        description = escape(series.description),
+        unit = escape(series.unit),
+        temporality = series.temporality.code(),
+        start = series.start_unix_nano,
+        now = now_ns,
+        count = series.count,
+        sum = format_double(series.sum),
     )
 }
 
@@ -281,6 +331,7 @@ fn format_double(value: f64) -> String {
 mod tests {
     use super::*;
     use crate::contract::{LINUX_CPU_TIME, MONITOR_GUEST_CPU_TIME};
+    use crate::histogram::{Histogram, Temporality};
     use crate::snapshot::{Kind, Point, Snapshot};
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -290,6 +341,8 @@ mod tests {
     fn json_names_both_cpu_seconds_and_the_lpar() {
         let snapshot = Snapshot {
             resource: vec![("zvm.lpar.name".to_string(), "ZVMLPAR1".to_string())],
+            histograms: Vec::new(),
+            dispatch_seconds: Vec::new(),
             points: vec![
                 Point {
                     name: LINUX_CPU_TIME,
@@ -311,7 +364,7 @@ mod tests {
                 },
             ],
         };
-        let json = metrics_json(&snapshot, 30);
+        let json = metrics_json(&snapshot, 30, Temporality::Cumulative);
         assert!(json.contains("\"name\":\"zvm.linux.cpu.time\""));
         assert!(json.contains("\"startTimeUnixNano\":\"1700000000000000000\""));
         assert!(json.contains("\"name\":\"zvm.monitor.guest.cpu.time\""));
@@ -353,5 +406,49 @@ mod tests {
         let empty = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
         assert_eq!(rejected_data_points(empty, false).unwrap(), 0);
         assert!(rejected_data_points(empty, true).is_err());
+    }
+
+    #[test]
+    fn histograms_use_explicit_buckets_and_the_selected_temporality() {
+        let mut histogram = Histogram::dispatch();
+        histogram.observe(0.25, 10);
+        let series = histogram.view(Temporality::Cumulative, 30);
+        let snapshot = Snapshot {
+            resource: Vec::new(),
+            points: vec![Point {
+                name: MONITOR_GUEST_CPU_TIME,
+                description: "fixture",
+                unit: "s",
+                kind: Kind::Counter,
+                attributes: Vec::new(),
+                value: 1.0,
+                start_unix_nano: 10,
+            }],
+            histograms: vec![series],
+            dispatch_seconds: Vec::new(),
+        };
+        let cumulative = metrics_json(&snapshot, 30, Temporality::Cumulative);
+        assert!(cumulative.contains("\"aggregationTemporality\":2"));
+        assert!(cumulative.contains("\"name\":\"zvm.monitor.dispatch.latency\""));
+        assert!(cumulative.contains("\"count\":\"1\""));
+        assert!(cumulative.contains("\"sum\":0.25"));
+        assert!(cumulative.contains("\"explicitBounds\":["));
+        assert!(cumulative.contains("0.25"));
+        let counts = cumulative
+            .split("\"bucketCounts\":[")
+            .nth(1)
+            .unwrap()
+            .split(']')
+            .next()
+            .unwrap();
+        let buckets: Vec<&str> = counts.split(',').collect();
+        assert_eq!(buckets.len(), 14);
+        assert_eq!(buckets[8], "\"1\"");
+
+        let delta = metrics_json(&snapshot, 30, Temporality::Delta);
+        assert!(delta.contains("\"sum\":{\"aggregationTemporality\":1"));
+        assert!(delta.contains("\"histogram\":{\"aggregationTemporality\":2"));
+        assert!(check_endpoint("http://127.0.0.1:4318/v1/metrics").is_ok());
+        assert!(check_endpoint("http://user:pass@127.0.0.1:4318").is_err());
     }
 }

@@ -1,0 +1,242 @@
+// Copyright 2026 z/VM OTel Exporter contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Text config reloaded on `SIGHUP`.
+//!
+//! A failed parse leaves the previous settings and the in-flight queue alone.
+//! Omitted keys keep their current values. The health listener is not part of
+//! this file.
+
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use std::time::Duration;
+
+use crate::error::{Error, Result};
+use crate::histogram::Temporality;
+use crate::monitor::DomainSet;
+use crate::otlp::check_endpoint;
+
+const CONFIG_CAP: usize = 64 * 1024;
+const MAX_INTERVAL_MS: u64 = 86_400_000;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentSettings {
+    pub endpoint: Option<String>,
+    pub batch_size: usize,
+    pub flush_interval: Duration,
+    pub temporality: Temporality,
+    pub domains: DomainSet,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Overlay {
+    pub settings: AgentSettings,
+    pub flush_interval_set: bool,
+}
+
+pub fn load_file(path: &Path, current: &AgentSettings) -> Result<Overlay> {
+    let text = read_config(path)?;
+    parse_overlay(current, &text)
+}
+
+pub fn parse_overlay(current: &AgentSettings, text: &str) -> Result<Overlay> {
+    let mut settings = current.clone();
+    let mut flush_interval_set = false;
+    for (line_no, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(Error::new(format!(
+                "config line {}: expected key = value",
+                line_no + 1
+            )));
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "endpoint" => {
+                check_endpoint(value)?;
+                settings.endpoint = Some(value.to_string());
+            }
+            "batch_size" => {
+                settings.batch_size = parse_batch_size(value, line_no)?;
+            }
+            "flush_interval_ms" => {
+                settings.flush_interval = parse_interval(value, line_no)?;
+                flush_interval_set = true;
+            }
+            "temporality" => {
+                settings.temporality = Temporality::parse(value).ok_or_else(|| {
+                    Error::new(format!(
+                        "config line {}: temporality must be cumulative or delta",
+                        line_no + 1
+                    ))
+                })?;
+            }
+            "domains" => {
+                settings.domains = DomainSet::parse(value)
+                    .map_err(|err| Error::new(format!("config line {}: {err}", line_no + 1)))?;
+            }
+            _ => {
+                return Err(Error::new(format!(
+                    "config line {}: unknown key {key}",
+                    line_no + 1
+                )));
+            }
+        }
+    }
+    Ok(Overlay {
+        settings,
+        flush_interval_set,
+    })
+}
+
+fn parse_batch_size(value: &str, line_no: usize) -> Result<usize> {
+    let parsed: u64 = value.parse().map_err(|_| {
+        Error::new(format!(
+            "config line {}: batch_size must be a whole number",
+            line_no + 1
+        ))
+    })?;
+    if !(1..=1024).contains(&parsed) {
+        return Err(Error::new(format!(
+            "config line {}: batch_size must be from 1 to 1024",
+            line_no + 1
+        )));
+    }
+    Ok(parsed as usize)
+}
+
+fn parse_interval(value: &str, line_no: usize) -> Result<Duration> {
+    let parsed: u64 = value.parse().map_err(|_| {
+        Error::new(format!(
+            "config line {}: flush_interval_ms must be a whole number",
+            line_no + 1
+        ))
+    })?;
+    if parsed == 0 || parsed > MAX_INTERVAL_MS {
+        return Err(Error::new(format!(
+            "config line {}: flush_interval_ms must be from 1 to {MAX_INTERVAL_MS}",
+            line_no + 1
+        )));
+    }
+    Ok(Duration::from_millis(parsed))
+}
+
+fn read_config(path: &Path) -> Result<String> {
+    let file =
+        File::open(path).map_err(|_| Error::new(format!("cannot read {}", path.display())))?;
+    let mut reader = Read::take(file, CONFIG_CAP as u64 + 1);
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::new(format!("cannot read {}", path.display())))?;
+    if bytes.len() > CONFIG_CAP {
+        return Err(Error::new(format!(
+            "{} exceeds {CONFIG_CAP} bytes",
+            path.display()
+        )));
+    }
+    String::from_utf8(bytes).map_err(|_| Error::new(format!("{} is not utf-8", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::histogram::Temporality;
+    use crate::monitor::DomainSet;
+    use crate::queue::{Batch, Ring};
+    use std::time::Duration;
+
+    fn base() -> AgentSettings {
+        AgentSettings {
+            endpoint: None,
+            batch_size: 8,
+            flush_interval: Duration::from_secs(10),
+            temporality: Temporality::Cumulative,
+            domains: DomainSet::all(),
+        }
+    }
+
+    #[test]
+    fn overlay_replaces_only_named_keys() {
+        let text = "\
+# reload sample
+endpoint = http://127.0.0.1:4318/v1/metrics
+batch_size = 2
+flush_interval_ms = 1500
+temporality = delta
+domains = system,processor
+";
+        let overlay = parse_overlay(&base(), text).unwrap();
+        assert!(overlay.flush_interval_set);
+        assert_eq!(
+            overlay.settings.endpoint.as_deref(),
+            Some("http://127.0.0.1:4318/v1/metrics")
+        );
+        assert_eq!(overlay.settings.batch_size, 2);
+        assert_eq!(overlay.settings.flush_interval, Duration::from_millis(1500));
+        assert_eq!(overlay.settings.temporality, Temporality::Delta);
+        assert!(overlay.settings.domains.system());
+        assert!(overlay.settings.domains.processor());
+        assert!(!overlay.settings.domains.guest());
+    }
+
+    #[test]
+    fn a_bad_file_does_not_resize_the_queue() {
+        let mut ring = Ring::new(4);
+        assert_eq!(
+            ring.push(Batch {
+                body: "a".to_string(),
+                samples: 1,
+            }),
+            0
+        );
+        assert_eq!(
+            ring.push(Batch {
+                body: "b".to_string(),
+                samples: 1,
+            }),
+            0
+        );
+        assert_eq!(
+            ring.push(Batch {
+                body: "c".to_string(),
+                samples: 1,
+            }),
+            0
+        );
+        let err = parse_overlay(&base(), "batch_size = 0\n").unwrap_err();
+        assert!(err.to_string().contains("batch_size"));
+        assert_eq!(ring.len(), 3);
+        let overlay = parse_overlay(&base(), "batch_size = 1\n").unwrap();
+        ring.set_capacity(overlay.settings.batch_size);
+        assert_eq!(ring.len(), 3);
+        assert_eq!(
+            ring.push(Batch {
+                body: "new".to_string(),
+                samples: 9,
+            }),
+            9
+        );
+        assert_eq!(ring.len(), 3);
+        assert_eq!(ring.front().unwrap().body, "a");
+    }
+
+    #[test]
+    fn omitted_keys_keep_the_previous_endpoint() {
+        let mut current = base();
+        current.endpoint = Some("http://127.0.0.1:9/v1/metrics".to_string());
+        let overlay = parse_overlay(&current, "temporality = delta\n").unwrap();
+        assert!(!overlay.flush_interval_set);
+        assert_eq!(
+            overlay.settings.endpoint.as_deref(),
+            Some("http://127.0.0.1:9/v1/metrics")
+        );
+        assert_eq!(overlay.settings.temporality, Temporality::Delta);
+        assert_eq!(overlay.settings.batch_size, 8);
+    }
+}

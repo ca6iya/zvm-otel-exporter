@@ -8,9 +8,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::contract::{
     self, AGENT_UP, HYPFS_GUEST_CPU_TIME, HYPFS_GUEST_MEMORY_LIMIT, HYPFS_GUEST_MEMORY_USAGE,
     LINUX_CPU_TIME, LINUX_DISK_IO, LINUX_MEMORY_LIMIT, LINUX_MEMORY_USAGE, LINUX_NETWORK_IO,
-    LINUX_SYSTEM_INFO, MONITOR_GUEST_CPU_TIME,
+    LINUX_SYSTEM_INFO, MONITOR_DASD_IO, MONITOR_DASD_THROUGHPUT, MONITOR_DECODE,
+    MONITOR_GUEST_CPU_TIME, MONITOR_PAGING_ALLOCATED, MONITOR_PAGING_RATE, MONITOR_PAGING_USED,
+    MONITOR_PAGING_UTILIZATION, MONITOR_PROCESSOR_UTILIZATION, MONITOR_SCHEDULER_QUEUE,
+    MONITOR_SYSTEM_CPU_COUNT, MONITOR_SYSTEM_CPU_UTILIZATION, MONITOR_USER_QUEUE,
 };
 use crate::error::{Error, Result};
+use crate::histogram::{HistogramSeries, Temporality};
 use crate::hypfs;
 use crate::monitor;
 use crate::procfs;
@@ -42,6 +46,9 @@ pub struct Point {
 pub struct Snapshot {
     pub resource: Vec<(String, String)>,
     pub points: Vec<Point>,
+    pub histograms: Vec<HistogramSeries>,
+    /// Dispatch latencies, in seconds, from processor frames in this scrape.
+    pub dispatch_seconds: Vec<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +58,7 @@ pub struct Paths {
     pub hypfs: PathBuf,
     pub monitor_file: Option<PathBuf>,
     pub monitor_frames: Option<PathBuf>,
+    pub domains: monitor::DomainSet,
     pub host_name: String,
     pub system_name: String,
     pub guest_name: String,
@@ -65,6 +73,7 @@ impl Default for Paths {
             hypfs: PathBuf::from("/sys/kernel/debug/s390_hypfs/diag_2fc"),
             monitor_file: None,
             monitor_frames: None,
+            domains: monitor::DomainSet::all(),
             host_name: String::new(),
             system_name: String::new(),
             guest_name: String::new(),
@@ -252,27 +261,31 @@ pub fn collect(paths: &Paths) -> Result<Snapshot> {
 
     if let Some(path) = &paths.monitor_file {
         let text = String::from_utf8_lossy(&monitor_bytes(path)?).into_owned();
-        push_monitor_guests(
-            &mut points,
-            monitor::parse_fixture(&text)?,
-            "Cumulative virtual CPU seconds from the monitor fixture.",
-        );
-    }
-
-    if let Some(path) = &paths.monitor_frames {
-        let parsed = monitor::parse_frames(&monitor_bytes(path)?);
-        if parsed.skipped > 0 {
-            eprintln!(
-                "zvm-agent: skipped {} malformed monitor frame(s) in {}",
-                parsed.skipped,
-                path.display()
+        let guests = monitor::parse_fixture(&text)?;
+        if paths.domains.guest() {
+            push_monitor_guests(
+                &mut points,
+                guests,
+                "Cumulative virtual CPU seconds from the monitor fixture.",
             );
         }
-        push_monitor_guests(
-            &mut points,
-            parsed.guests,
-            "Cumulative virtual CPU seconds recovered from a synthetic monitor frame.",
-        );
+    }
+
+    let mut dispatch_seconds = Vec::new();
+    if let Some(path) = &paths.monitor_frames {
+        let parsed = monitor::parse_frames(&monitor_bytes(path)?);
+        let disabled =
+            push_frame_samples(&mut points, &mut dispatch_seconds, &parsed, paths.domains);
+        if parsed.skipped > 0 || parsed.truncated > 0 || parsed.unknown > 0 || disabled > 0 {
+            eprintln!(
+                "zvm-agent: monitor frames in {}: skipped {} malformed, truncated {}, unknown {}, disabled {}",
+                path.display(),
+                parsed.skipped,
+                parsed.truncated,
+                parsed.unknown,
+                disabled
+            );
+        }
     }
 
     points.retain(|point| contract::emits(point.name));
@@ -281,7 +294,12 @@ pub fn collect(paths: &Paths) -> Result<Snapshot> {
             .cmp(right.name)
             .then_with(|| left.attributes.cmp(&right.attributes))
     });
-    Ok(Snapshot { resource, points })
+    Ok(Snapshot {
+        resource,
+        points,
+        histograms: Vec::new(),
+        dispatch_seconds,
+    })
 }
 
 pub fn unix_nanos() -> u64 {
@@ -289,6 +307,198 @@ pub fn unix_nanos() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos() as u64)
         .unwrap_or(0)
+}
+
+fn push_frame_samples(
+    points: &mut Vec<Point>,
+    dispatch_seconds: &mut Vec<f64>,
+    parsed: &monitor::FrameParse,
+    domains: monitor::DomainSet,
+) -> u64 {
+    let mut disabled = 0_u64;
+    if domains.guest() {
+        push_monitor_guests(
+            points,
+            parsed.guests.clone(),
+            "Cumulative virtual CPU seconds recovered from a synthetic monitor frame.",
+        );
+    } else {
+        disabled = disabled.saturating_add(parsed.guests.len() as u64);
+    }
+    if domains.system() {
+        if let Some(system) = parsed.systems.last() {
+            points.push(gauge(
+                MONITOR_SYSTEM_CPU_COUNT,
+                "Logical CPUs from a synthetic system-domain frame.",
+                "{cpu}",
+                system.cpu_count as f64,
+            ));
+            points.push(gauge(
+                MONITOR_SYSTEM_CPU_UTILIZATION,
+                "System CPU utilization from a synthetic system-domain frame.",
+                "1",
+                system.utilization,
+            ));
+        }
+    } else {
+        disabled = disabled.saturating_add(parsed.systems.len() as u64);
+    }
+    if domains.processor() {
+        let mut last = std::collections::BTreeMap::<u16, &monitor::ProcessorSample>::new();
+        for cpu in &parsed.processors {
+            dispatch_seconds.push(cpu.dispatch_us as f64 / 1_000_000.0);
+            last.insert(cpu.id, cpu);
+        }
+        for (id, cpu) in last {
+            points.push(labeled(
+                MONITOR_PROCESSOR_UTILIZATION,
+                "Processor utilization from a synthetic processor frame.",
+                "1",
+                Kind::Gauge,
+                vec![("zvm.processor.id".to_string(), id.to_string())],
+                cpu.utilization,
+            ));
+        }
+    } else {
+        disabled = disabled.saturating_add(parsed.processors.len() as u64);
+    }
+    if domains.storage() {
+        if let Some(storage) = parsed.storage.last() {
+            let utilization = if storage.allocated_pages == 0 {
+                0.0
+            } else {
+                storage.used_pages as f64 / storage.allocated_pages as f64
+            };
+            points.push(gauge(
+                MONITOR_PAGING_ALLOCATED,
+                "Paging pages allocated, from a synthetic storage frame.",
+                "{page}",
+                storage.allocated_pages as f64,
+            ));
+            points.push(gauge(
+                MONITOR_PAGING_USED,
+                "Paging pages in use, from a synthetic storage frame.",
+                "{page}",
+                storage.used_pages as f64,
+            ));
+            points.push(gauge(
+                MONITOR_PAGING_RATE,
+                "Paging rate from a synthetic storage frame.",
+                "{page}/s",
+                storage.rate_pages_per_sec as f64,
+            ));
+            points.push(gauge(
+                MONITOR_PAGING_UTILIZATION,
+                "Paging pages in use divided by pages allocated.",
+                "1",
+                utilization,
+            ));
+        }
+    } else {
+        disabled = disabled.saturating_add(parsed.storage.len() as u64);
+    }
+    if domains.user() {
+        if let Some(queues) = parsed.schedulers.last() {
+            for (queue, depth) in [
+                ("dispatch", queues.dispatch),
+                ("eligible", queues.eligible),
+                ("dormant", queues.dormant),
+            ] {
+                points.push(labeled(
+                    MONITOR_SCHEDULER_QUEUE,
+                    "Scheduler list depth from a synthetic user-domain frame.",
+                    "{guest}",
+                    Kind::Gauge,
+                    vec![("zvm.scheduler.queue".to_string(), queue.to_string())],
+                    depth as f64,
+                ));
+            }
+        }
+        let mut values = std::collections::BTreeMap::<String, u32>::new();
+        let mut order = Vec::<String>::new();
+        for user in &parsed.users {
+            if !values.contains_key(&user.id) {
+                order.push(user.id.clone());
+            }
+            values.insert(user.id.clone(), user.depth);
+        }
+        for id in order {
+            let depth = values.remove(&id).unwrap_or(0);
+            points.push(labeled(
+                MONITOR_USER_QUEUE,
+                "Per-userid queue depth from a synthetic user-domain frame.",
+                "{thread}",
+                Kind::Gauge,
+                vec![("zvm.guest.id".to_string(), id)],
+                depth as f64,
+            ));
+        }
+    } else {
+        disabled = disabled.saturating_add(parsed.schedulers.len() as u64);
+        disabled = disabled.saturating_add(parsed.users.len() as u64);
+    }
+    if domains.dasd() {
+        let mut values = std::collections::BTreeMap::<u16, &monitor::DasdSample>::new();
+        for sample in &parsed.dasd {
+            values.insert(sample.device, sample);
+        }
+        for (device, sample) in values {
+            let id = format!("{device:04X}");
+            points.push(labeled(
+                MONITOR_DASD_IO,
+                "DASD I/O rate from a synthetic DASD frame.",
+                "{io}/s",
+                Kind::Gauge,
+                vec![("zvm.device.id".to_string(), id.clone())],
+                sample.io_per_sec as f64,
+            ));
+            points.push(labeled(
+                MONITOR_DASD_THROUGHPUT,
+                "DASD byte rate from a synthetic DASD frame.",
+                "By/s",
+                Kind::Gauge,
+                vec![("zvm.device.id".to_string(), id)],
+                sample.bytes_per_sec as f64,
+            ));
+        }
+    } else {
+        disabled = disabled.saturating_add(parsed.dasd.len() as u64);
+    }
+    for (state, value) in [
+        ("skipped", parsed.skipped),
+        ("truncated", parsed.truncated),
+        ("unknown", parsed.unknown),
+        ("disabled", disabled),
+    ] {
+        points.push(labeled(
+            MONITOR_DECODE,
+            "Synthetic monitor frames that were skipped, truncated, unknown, or disabled.",
+            "{record}",
+            Kind::Gauge,
+            vec![("zvm.monitor.decode.state".to_string(), state.to_string())],
+            value as f64,
+        ));
+    }
+    disabled
+}
+
+fn labeled(
+    name: &'static str,
+    description: &'static str,
+    unit: &'static str,
+    kind: Kind,
+    attributes: Vec<(String, String)>,
+    value: f64,
+) -> Point {
+    Point {
+        name,
+        description,
+        unit,
+        kind,
+        attributes,
+        value,
+        start_unix_nano: 0,
+    }
 }
 
 fn push_monitor_guests(
@@ -392,27 +602,65 @@ struct SeenCounter {
     previous: f64,
 }
 
+#[derive(Clone, Copy)]
+struct DeltaPrev {
+    start: u64,
+    cumulative: f64,
+    exported_at: u64,
+}
+
 #[derive(Default)]
 pub struct UnknownStarts {
     seen: std::collections::BTreeMap<String, SeenCounter>,
+    delta_prev: std::collections::BTreeMap<String, DeltaPrev>,
 }
 
 impl UnknownStarts {
+    /// Rebase counters, then export either the cumulative value or the increase
+    /// since the previous export.
+    pub fn apply(&mut self, snapshot: &mut Snapshot, now_ns: u64, temporality: Temporality) {
+        self.rebase(snapshot, now_ns);
+        if temporality != Temporality::Delta {
+            return;
+        }
+        for point in &mut snapshot.points {
+            if point.kind != Kind::Counter {
+                continue;
+            }
+            let key = series_key(point);
+            let cumulative = point.value;
+            let start = point.start_unix_nano;
+            if let Some(prev) = self.delta_prev.get(&key).copied() {
+                if prev.start == start {
+                    point.value = (cumulative - prev.cumulative).max(0.0);
+                    point.start_unix_nano = prev.exported_at;
+                } else {
+                    point.value = 0.0;
+                }
+            } else {
+                point.value = 0.0;
+            }
+            self.delta_prev.insert(
+                key,
+                DeltaPrev {
+                    start,
+                    cumulative,
+                    exported_at: now_ns,
+                },
+            );
+        }
+    }
+
+    pub fn reset_delta(&mut self) {
+        self.delta_prev.clear();
+    }
+
     pub fn rebase(&mut self, snapshot: &mut Snapshot, now_ns: u64) {
         for point in &mut snapshot.points {
             if point.kind != Kind::Counter || point.start_unix_nano != 0 {
                 continue;
             }
-            let key = format!(
-                "{}|{}",
-                point.name,
-                point
-                    .attributes
-                    .iter()
-                    .map(|(key, value)| format!("{key}={value}"))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
+            let key = series_key(point);
             let raw = point.value;
             match self.seen.get(&key).copied() {
                 Some(seen) if raw + 1e-9 >= seen.previous => {
@@ -441,6 +689,19 @@ impl UnknownStarts {
             }
         }
     }
+}
+
+fn series_key(point: &Point) -> String {
+    format!(
+        "{}|{}",
+        point.name,
+        point
+            .attributes
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    )
 }
 
 fn push_attr(attrs: &mut Vec<(String, String)>, key: &str, value: &str) {
@@ -531,6 +792,7 @@ mod tests {
             hypfs: root.join("diag_2fc"),
             monitor_file: Some(root.join("monitor.txt")),
             monitor_frames: None,
+            domains: monitor::DomainSet::all(),
             host_name: String::new(),
             system_name: String::new(),
             guest_name: String::new(),
@@ -612,6 +874,7 @@ mod tests {
             hypfs: root.join("missing-hypfs"),
             monitor_file: Some(proc_root),
             monitor_frames: None,
+            domains: monitor::DomainSet::all(),
             host_name: String::new(),
             system_name: String::new(),
             guest_name: String::new(),
@@ -656,6 +919,7 @@ mod tests {
             hypfs: root.join("missing-hypfs"),
             monitor_file: None,
             monitor_frames: Some(root.join("frames.bin")),
+            domains: monitor::DomainSet::all(),
             host_name: String::new(),
             system_name: String::new(),
             guest_name: String::new(),
@@ -731,6 +995,119 @@ mod tests {
                 value,
                 start_unix_nano: 0,
             }],
+            histograms: Vec::new(),
+            dispatch_seconds: Vec::new(),
         }
+    }
+
+    #[test]
+    fn delta_temporality_exports_the_increase_since_the_previous_sample() {
+        let mut starts = UnknownStarts::default();
+        let mut first = sample_counter(5.0);
+        starts.apply(&mut first, 100, Temporality::Delta);
+        assert_eq!(first.points[0].value, 0.0);
+        assert_eq!(first.points[0].start_unix_nano, 100);
+        let mut second = sample_counter(8.0);
+        starts.apply(&mut second, 200, Temporality::Delta);
+        assert_eq!(second.points[0].value, 3.0);
+        assert_eq!(second.points[0].start_unix_nano, 100);
+        let mut third = sample_counter(9.0);
+        starts.apply(&mut third, 300, Temporality::Delta);
+        assert_eq!(third.points[0].value, 1.0);
+        assert_eq!(third.points[0].start_unix_nano, 200);
+        let mut reset = sample_counter(1.0);
+        starts.apply(&mut reset, 400, Temporality::Delta);
+        assert_eq!(reset.points[0].value, 0.0);
+        assert_eq!(reset.points[0].start_unix_nano, 400);
+    }
+
+    #[test]
+    fn disabled_domains_keep_later_records_and_count_the_ones_left_out() {
+        let root = std::env::temp_dir().join(format!("zvm-agent-domains-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let proc_root = root.join("proc");
+        fs::create_dir_all(proc_root.join("net")).unwrap();
+        fs::write(proc_root.join("stat"), "cpu0 1 0 0 0 0 0 0 0 0 0\n").unwrap();
+        fs::write(
+            proc_root.join("meminfo"),
+            "MemTotal: 1024 kB\nMemAvailable: 512 kB\n",
+        )
+        .unwrap();
+        fs::write(proc_root.join("diskstats"), "").unwrap();
+        fs::write(proc_root.join("net/dev"), "").unwrap();
+        let mut frames = crate::monitor::encode_system(8, 250_000);
+        frames.extend(crate::monitor::encode_processor(2, 500_000, 1_500));
+        frames.extend(crate::monitor::encode_storage(1_000, 250, 6));
+        frames.extend(crate::monitor::encode_scheduler(4, 7, 9));
+        frames.extend(crate::monitor::encode_user("LINUX1", 3).unwrap());
+        frames.extend(crate::monitor::encode_dasd(0x0190, 120, 4_096));
+        frames.extend(crate::monitor::encode_frame("LINUX1", 2_000_000).unwrap());
+        fs::write(root.join("frames.bin"), &frames).unwrap();
+        let mut domains = monitor::DomainSet::parse("guest,storage").unwrap();
+        let snapshot = collect(&Paths {
+            sysinfo: root.join("missing"),
+            proc_root: proc_root.clone(),
+            hypfs: root.join("missing-hypfs"),
+            monitor_file: None,
+            monitor_frames: Some(root.join("frames.bin")),
+            domains,
+            host_name: String::new(),
+            system_name: String::new(),
+            guest_name: String::new(),
+            arch: "s390x".to_string(),
+        })
+        .unwrap();
+        assert!(snapshot
+            .points
+            .iter()
+            .any(|point| point.name == MONITOR_GUEST_CPU_TIME && point.value == 2.0));
+        assert!(snapshot
+            .points
+            .iter()
+            .any(|point| point.name == MONITOR_PAGING_ALLOCATED && point.value == 1_000.0));
+        assert_eq!(snapshot.dispatch_seconds.len(), 0);
+        assert!(snapshot
+            .points
+            .iter()
+            .all(|point| point.name != MONITOR_SYSTEM_CPU_COUNT
+                && point.name != MONITOR_PROCESSOR_UTILIZATION
+                && point.name != MONITOR_DASD_IO));
+        let disabled = snapshot
+            .points
+            .iter()
+            .find(|point| {
+                point.name == MONITOR_DECODE
+                    && point.attributes.iter().any(|(key, value)| {
+                        key == "zvm.monitor.decode.state" && value == "disabled"
+                    })
+            })
+            .unwrap();
+        assert_eq!(disabled.value, 5.0);
+
+        domains = monitor::DomainSet::parse("processor").unwrap();
+        let snapshot = collect(&Paths {
+            sysinfo: root.join("missing"),
+            proc_root,
+            hypfs: root.join("missing-hypfs"),
+            monitor_file: None,
+            monitor_frames: Some(root.join("frames.bin")),
+            domains,
+            host_name: String::new(),
+            system_name: String::new(),
+            guest_name: String::new(),
+            arch: "s390x".to_string(),
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(snapshot.dispatch_seconds.len(), 1);
+        assert!((snapshot.dispatch_seconds[0] - (1_500.0 / 1_000_000.0)).abs() < 1e-12);
+        assert!(snapshot
+            .points
+            .iter()
+            .any(|point| point.name == MONITOR_PROCESSOR_UTILIZATION && point.value == 0.5));
+        assert!(snapshot
+            .points
+            .iter()
+            .all(|point| point.name != MONITOR_GUEST_CPU_TIME));
     }
 }
