@@ -1,17 +1,17 @@
 // Copyright 2026 z/VM OTel Exporter contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Fixture stand-in for CP Monitor user-domain CPU time.
+//! Synthetic CP Monitor frames.
 //!
-//! One guest per line: `USERID MICROSECONDS`. A `#` starts a comment when it
-//! is the first character and the next character is whitespace, or when it
-//! follows whitespace. `#` inside a userid, as in `#SYS` or `A#B`, is kept.
-//! The number is a cumulative counter, the same shape a later monreader
-//! decoder would hand the aggregator. This parser does not read monitor
-//! records, and nothing in this crate opens `/dev/monreader`.
+//! The text fixture is one guest per line: `USERID MICROSECONDS`. A `#` starts
+//! a comment when it is the first character and the next character is
+//! whitespace, or when it follows whitespace. `#` inside a userid, as in
+//! `#SYS` or `A#B`, is kept. Nothing in this crate opens `/dev/monreader`.
 //!
 //! [`parse_frames`] reads a synthetic stand-in for a CP Monitor / DCSS record
-//! stream. Each frame is 24 bytes, big-endian:
+//! stream. It is not an IBM `MRHDR` layout.
+//!
+//! Version 1 frames are 24 bytes, big-endian, and carry guest CPU time:
 //!
 //! ```text
 //! 0..2   u16 length, always 24
@@ -19,26 +19,209 @@
 //! 3      version 1
 //! 4      domain 1 (synthetic guest-cpu domain, not an IBM domain number)
 //! 5      record 1 (cumulative CPU microseconds)
-//! 6..8   reserved, zero
+//! 6..8   reserved
 //! 8..16  u64 microseconds
 //! 16..24 userid, ASCII, space padded
 //! ```
 //!
-//! A truncated or malformed frame is skipped. Later well-formed frames are
-//! kept. This is not a decoder for a live `*MONITOR` DCSS.
+//! Version 2 frames are length-prefixed. The last byte is the XOR of every
+//! earlier byte, so a truncated prefix does not validate as a later record.
+//!
+//! ```text
+//! 0..2   u16 length, including the checksum byte
+//! 2      magic 0xA7
+//! 3      version 2
+//! 4      domain
+//! 5      record
+//! 6..8   reserved
+//! 8..    payload
+//! last   checksum
+//! ```
+//!
+//! Domains: `0x10` system, `0x11` processor, `0x12` storage, `0x13` user,
+//! `0x14` DASD. A short or unknown record increments a counter and the scan
+//! continues at the next byte, or at the next checksum-valid frame when the
+//! length is trusted. A bad frame does not hide a later good one.
 
 use crate::error::{Error, Result};
 
 pub const FRAME_LEN: usize = 24;
 const MAGIC: u8 = 0xA7;
 const VERSION: u8 = 1;
+const VERSION2: u8 = 2;
 const SYNTHETIC_DOMAIN: u8 = 1;
 const RECORD_CPU: u8 = 1;
+const MAX_FRAME: usize = 4096;
+const MIN_V2: usize = 9;
 
-#[derive(Debug, PartialEq)]
+pub const DOMAIN_SYSTEM: u8 = 0x10;
+pub const DOMAIN_PROCESSOR: u8 = 0x11;
+pub const DOMAIN_STORAGE: u8 = 0x12;
+pub const DOMAIN_USER: u8 = 0x13;
+pub const DOMAIN_DASD: u8 = 0x14;
+
+const RECORD_SYSTEM: u8 = 1;
+const RECORD_PROCESSOR: u8 = 1;
+const RECORD_STORAGE: u8 = 1;
+const RECORD_SCHEDULER: u8 = 1;
+const RECORD_USER_QUEUE: u8 = 2;
+const RECORD_DASD: u8 = 1;
+
+const SYSTEM_LEN: usize = 17;
+const PROCESSOR_LEN: usize = 21;
+const STORAGE_LEN: usize = 29;
+const SCHEDULER_LEN: usize = 21;
+const USER_LEN: usize = 21;
+const DASD_LEN: usize = 21;
+
+const GUEST_BIT: u8 = 1 << 0;
+const SYSTEM_BIT: u8 = 1 << 1;
+const PROCESSOR_BIT: u8 = 1 << 2;
+const STORAGE_BIT: u8 = 1 << 3;
+const USER_BIT: u8 = 1 << 4;
+const DASD_BIT: u8 = 1 << 5;
+const ALL_BITS: u8 = GUEST_BIT | SYSTEM_BIT | PROCESSOR_BIT | STORAGE_BIT | USER_BIT | DASD_BIT;
+
+/// Monitor domains the exporter is allowed to emit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DomainSet {
+    mask: u8,
+}
+
+impl Default for DomainSet {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl DomainSet {
+    pub fn all() -> Self {
+        Self { mask: ALL_BITS }
+    }
+
+    pub fn guest(self) -> bool {
+        self.mask & GUEST_BIT != 0
+    }
+
+    pub fn system(self) -> bool {
+        self.mask & SYSTEM_BIT != 0
+    }
+
+    pub fn processor(self) -> bool {
+        self.mask & PROCESSOR_BIT != 0
+    }
+
+    pub fn storage(self) -> bool {
+        self.mask & STORAGE_BIT != 0
+    }
+
+    pub fn user(self) -> bool {
+        self.mask & USER_BIT != 0
+    }
+
+    pub fn dasd(self) -> bool {
+        self.mask & DASD_BIT != 0
+    }
+
+    pub fn names(self) -> String {
+        let mut names = Vec::new();
+        if self.guest() {
+            names.push("guest");
+        }
+        if self.system() {
+            names.push("system");
+        }
+        if self.processor() {
+            names.push("processor");
+        }
+        if self.storage() {
+            names.push("storage");
+        }
+        if self.user() {
+            names.push("user");
+        }
+        if self.dasd() {
+            names.push("dasd");
+        }
+        names.join(",")
+    }
+
+    /// `all`, or a comma-separated subset of the domain names.
+    pub fn parse(text: &str) -> Result<Self> {
+        let text = text.trim();
+        if text == "all" {
+            return Ok(Self::all());
+        }
+        if text.is_empty() {
+            return Err(Error::new("monitor domains must name at least one domain"));
+        }
+        let mut mask = 0_u8;
+        for part in text.split(',') {
+            let name = part.trim();
+            let bit = match name {
+                "guest" => GUEST_BIT,
+                "system" => SYSTEM_BIT,
+                "processor" => PROCESSOR_BIT,
+                "storage" => STORAGE_BIT,
+                "user" => USER_BIT,
+                "dasd" => DASD_BIT,
+                _ => {
+                    return Err(Error::new(format!("unknown monitor domain {name}")));
+                }
+            };
+            if mask & bit != 0 {
+                return Err(Error::new(format!("monitor domain {name} is repeated")));
+            }
+            mask |= bit;
+        }
+        Ok(Self { mask })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct MonitorGuest {
     pub id: String,
     pub cpu_time_seconds: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SystemSample {
+    pub cpu_count: u16,
+    pub utilization: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcessorSample {
+    pub id: u16,
+    pub utilization: f64,
+    pub dispatch_us: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StorageSample {
+    pub allocated_pages: u64,
+    pub used_pages: u64,
+    pub rate_pages_per_sec: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SchedulerSample {
+    pub dispatch: u32,
+    pub eligible: u32,
+    pub dormant: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserQueueSample {
+    pub id: String,
+    pub depth: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DasdSample {
+    pub device: u16,
+    pub io_per_sec: u32,
+    pub bytes_per_sec: u32,
 }
 
 pub fn parse_fixture(text: &str) -> Result<Vec<MonitorGuest>> {
@@ -96,48 +279,306 @@ fn valid_userid(id: &str) -> bool {
 #[derive(Debug, PartialEq)]
 pub struct FrameParse {
     pub guests: Vec<MonitorGuest>,
+    pub systems: Vec<SystemSample>,
+    pub processors: Vec<ProcessorSample>,
+    pub storage: Vec<StorageSample>,
+    pub schedulers: Vec<SchedulerSample>,
+    pub users: Vec<UserQueueSample>,
+    pub dasd: Vec<DasdSample>,
     pub skipped: u64,
+    pub truncated: u64,
+    pub unknown: u64,
 }
 
-/// Recover guest CPU samples from a synthetic monitor frame stream.
+/// Recover monitor samples from a synthetic frame stream.
 ///
-/// Garbage between frames, a bad userid, and a short tail are counted in
-/// `skipped`. They do not discard guests that were already decoded or a
-/// later frame that is intact.
+/// Junk, a bad userid, a checksum failure, and a short tail are counted.
+/// They do not discard samples that were already decoded or a later frame
+/// that is intact. Unknown record types are counted and skipped as a whole
+/// frame when their checksum matches.
 pub fn parse_frames(bytes: &[u8]) -> FrameParse {
-    let mut guests = Vec::new();
-    let mut skipped = 0u64;
+    let mut parsed = FrameParse {
+        guests: Vec::new(),
+        systems: Vec::new(),
+        processors: Vec::new(),
+        storage: Vec::new(),
+        schedulers: Vec::new(),
+        users: Vec::new(),
+        dasd: Vec::new(),
+        skipped: 0,
+        truncated: 0,
+        unknown: 0,
+    };
     let mut index = 0;
     let mut in_junk = false;
     while index < bytes.len() {
-        if bytes.len() - index < FRAME_LEN {
+        let remaining = bytes.len() - index;
+        if remaining < 4 {
             if !in_junk {
-                skipped = skipped.saturating_add(1);
+                parsed.skipped = parsed.skipped.saturating_add(1);
             }
             break;
         }
-        if frame_header(&bytes[index..index + FRAME_LEN]) {
-            in_junk = false;
-            match decode_frame(&bytes[index..index + FRAME_LEN]) {
-                Some(guest) => {
-                    guests.push(guest);
-                    index += FRAME_LEN;
-                }
-                None => {
-                    skipped = skipped.saturating_add(1);
-                    in_junk = true;
-                    index += 1;
-                }
-            }
+        let magic = bytes.get(index + 2).copied().unwrap_or(0);
+        let version = bytes.get(index + 3).copied().unwrap_or(0);
+        if magic != MAGIC || (version != VERSION && version != VERSION2) {
+            note_junk(&mut parsed.skipped, &mut in_junk);
+            index += 1;
             continue;
         }
-        if !in_junk {
-            skipped = skipped.saturating_add(1);
-            in_junk = true;
+        if version == VERSION {
+            if remaining < FRAME_LEN {
+                if !in_junk {
+                    parsed.skipped = parsed.skipped.saturating_add(1);
+                }
+                break;
+            }
+            let frame = match bytes.get(index..index + FRAME_LEN) {
+                Some(frame) => frame,
+                None => break,
+            };
+            let length = u16_at(frame, 0).unwrap_or(0) as usize;
+            if length == FRAME_LEN
+                && frame.get(4) == Some(&SYNTHETIC_DOMAIN)
+                && frame.get(5) == Some(&RECORD_CPU)
+            {
+                in_junk = false;
+                match decode_guest(frame) {
+                    Some(guest) => {
+                        parsed.guests.push(guest);
+                        index += FRAME_LEN;
+                    }
+                    None => {
+                        parsed.skipped = parsed.skipped.saturating_add(1);
+                        in_junk = true;
+                        index += 1;
+                    }
+                }
+                continue;
+            }
+            note_junk(&mut parsed.skipped, &mut in_junk);
+            index += 1;
+            continue;
         }
-        index += 1;
+        let length = u16_at(bytes, index).unwrap_or(0) as usize;
+        if !(MIN_V2..=MAX_FRAME).contains(&length) {
+            note_junk(&mut parsed.skipped, &mut in_junk);
+            index += 1;
+            continue;
+        }
+        if remaining < length {
+            note_junk(&mut parsed.truncated, &mut in_junk);
+            index += 1;
+            continue;
+        }
+        let frame = match bytes.get(index..index + length) {
+            Some(frame) => frame,
+            None => break,
+        };
+        if !checksum_ok(frame) {
+            note_junk(&mut parsed.truncated, &mut in_junk);
+            index += 1;
+            continue;
+        }
+        match decode_v2(frame) {
+            V2::System(sample) => parsed.systems.push(sample),
+            V2::Processor(sample) => parsed.processors.push(sample),
+            V2::Storage(sample) => parsed.storage.push(sample),
+            V2::Scheduler(sample) => parsed.schedulers.push(sample),
+            V2::User(sample) => parsed.users.push(sample),
+            V2::Dasd(sample) => parsed.dasd.push(sample),
+            V2::Unknown => parsed.unknown = parsed.unknown.saturating_add(1),
+            V2::Truncated => parsed.truncated = parsed.truncated.saturating_add(1),
+        }
+        in_junk = false;
+        index += length;
     }
-    FrameParse { guests, skipped }
+    parsed
+}
+
+fn note_junk(counter: &mut u64, in_junk: &mut bool) {
+    if !*in_junk {
+        *counter = counter.saturating_add(1);
+        *in_junk = true;
+    }
+}
+
+enum V2 {
+    System(SystemSample),
+    Processor(ProcessorSample),
+    Storage(StorageSample),
+    Scheduler(SchedulerSample),
+    User(UserQueueSample),
+    Dasd(DasdSample),
+    Unknown,
+    Truncated,
+}
+
+fn decode_v2(frame: &[u8]) -> V2 {
+    let domain = frame.get(4).copied().unwrap_or(0);
+    let record = frame.get(5).copied().unwrap_or(0);
+    let need = match (domain, record) {
+        (DOMAIN_SYSTEM, RECORD_SYSTEM) => SYSTEM_LEN,
+        (DOMAIN_PROCESSOR, RECORD_PROCESSOR) => PROCESSOR_LEN,
+        (DOMAIN_STORAGE, RECORD_STORAGE) => STORAGE_LEN,
+        (DOMAIN_USER, RECORD_SCHEDULER) => SCHEDULER_LEN,
+        (DOMAIN_USER, RECORD_USER_QUEUE) => USER_LEN,
+        (DOMAIN_DASD, RECORD_DASD) => DASD_LEN,
+        _ => return V2::Unknown,
+    };
+    if frame.len() < need {
+        return V2::Truncated;
+    }
+    match (domain, record) {
+        (DOMAIN_SYSTEM, RECORD_SYSTEM) => {
+            let cpu_count = match u16_at(frame, 8) {
+                Some(value) => value,
+                None => return V2::Truncated,
+            };
+            let ppm = match u32_at(frame, 12) {
+                Some(value) => value,
+                None => return V2::Truncated,
+            };
+            V2::System(SystemSample {
+                cpu_count,
+                utilization: ppm as f64 / 1_000_000.0,
+            })
+        }
+        (DOMAIN_PROCESSOR, RECORD_PROCESSOR) => {
+            let id = match u16_at(frame, 8) {
+                Some(value) => value,
+                None => return V2::Truncated,
+            };
+            let ppm = match u32_at(frame, 12) {
+                Some(value) => value,
+                None => return V2::Truncated,
+            };
+            let dispatch_us = match u32_at(frame, 16) {
+                Some(value) => value,
+                None => return V2::Truncated,
+            };
+            V2::Processor(ProcessorSample {
+                id,
+                utilization: ppm as f64 / 1_000_000.0,
+                dispatch_us,
+            })
+        }
+        (DOMAIN_STORAGE, RECORD_STORAGE) => {
+            let allocated_pages = match u64_at(frame, 8) {
+                Some(value) => value,
+                None => return V2::Truncated,
+            };
+            let used_pages = match u64_at(frame, 16) {
+                Some(value) => value,
+                None => return V2::Truncated,
+            };
+            let rate_pages_per_sec = match u32_at(frame, 24) {
+                Some(value) => value,
+                None => return V2::Truncated,
+            };
+            V2::Storage(StorageSample {
+                allocated_pages,
+                used_pages,
+                rate_pages_per_sec,
+            })
+        }
+        (DOMAIN_USER, RECORD_SCHEDULER) => {
+            let dispatch = match u32_at(frame, 8) {
+                Some(value) => value,
+                None => return V2::Truncated,
+            };
+            let eligible = match u32_at(frame, 12) {
+                Some(value) => value,
+                None => return V2::Truncated,
+            };
+            let dormant = match u32_at(frame, 16) {
+                Some(value) => value,
+                None => return V2::Truncated,
+            };
+            V2::Scheduler(SchedulerSample {
+                dispatch,
+                eligible,
+                dormant,
+            })
+        }
+        (DOMAIN_USER, RECORD_USER_QUEUE) => match userid_at(frame, 8) {
+            Some(id) => {
+                let depth = match u32_at(frame, 16) {
+                    Some(value) => value,
+                    None => return V2::Truncated,
+                };
+                V2::User(UserQueueSample { id, depth })
+            }
+            None => V2::Truncated,
+        },
+        (DOMAIN_DASD, RECORD_DASD) => {
+            let device = match u16_at(frame, 8) {
+                Some(value) => value,
+                None => return V2::Truncated,
+            };
+            let io_per_sec = match u32_at(frame, 12) {
+                Some(value) => value,
+                None => return V2::Truncated,
+            };
+            let bytes_per_sec = match u32_at(frame, 16) {
+                Some(value) => value,
+                None => return V2::Truncated,
+            };
+            V2::Dasd(DasdSample {
+                device,
+                io_per_sec,
+                bytes_per_sec,
+            })
+        }
+        _ => V2::Unknown,
+    }
+}
+
+fn decode_guest(frame: &[u8]) -> Option<MonitorGuest> {
+    let micros = u64_at(frame, 8)?;
+    let id = userid_at(frame, 16)?;
+    Some(MonitorGuest {
+        id,
+        cpu_time_seconds: (micros as f64) / 1_000_000.0,
+    })
+}
+
+fn userid_at(frame: &[u8], offset: usize) -> Option<String> {
+    let bytes = frame.get(offset..offset + 8)?;
+    let text = std::str::from_utf8(bytes).ok()?;
+    let id = text.trim_end();
+    if valid_userid(id) {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+fn checksum_ok(frame: &[u8]) -> bool {
+    let Some((&tail, body)) = frame.split_last() else {
+        return false;
+    };
+    if body.len() < 8 {
+        return false;
+    }
+    body.iter().fold(0_u8, |acc, byte| acc ^ byte) == tail
+}
+
+fn u16_at(frame: &[u8], offset: usize) -> Option<u16> {
+    let bytes = frame.get(offset..offset + 2)?;
+    Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+fn u32_at(frame: &[u8], offset: usize) -> Option<u32> {
+    let bytes = frame.get(offset..offset + 4)?;
+    Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn u64_at(frame: &[u8], offset: usize) -> Option<u64> {
+    let bytes = frame.get(offset..offset + 8)?;
+    Some(u64::from_be_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
 }
 
 pub fn encode_frame(id: &str, microseconds: u64) -> Result<Vec<u8>> {
@@ -157,25 +598,75 @@ pub fn encode_frame(id: &str, microseconds: u64) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
-fn frame_header(frame: &[u8]) -> bool {
-    let length = u16::from_be_bytes([frame[0], frame[1]]) as usize;
-    length == FRAME_LEN
-        && frame[2] == MAGIC
-        && frame[3] == VERSION
-        && frame[4] == SYNTHETIC_DOMAIN
-        && frame[5] == RECORD_CPU
+pub fn encode_record(domain: u8, record: u8, payload: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(9 + payload.len());
+    raw.extend_from_slice(&[0, 0, MAGIC, VERSION2, domain, record, 0, 0]);
+    raw.extend_from_slice(payload);
+    seal(raw)
 }
 
-fn decode_frame(frame: &[u8]) -> Option<MonitorGuest> {
-    let micros = u64::from_be_bytes(frame[8..16].try_into().ok()?);
-    let id = std::str::from_utf8(&frame[16..24]).ok()?.trim_end();
+pub fn encode_system(cpu_count: u16, utilization_ppm: u32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(8);
+    payload.extend_from_slice(&cpu_count.to_be_bytes());
+    payload.extend_from_slice(&0_u16.to_be_bytes());
+    payload.extend_from_slice(&utilization_ppm.to_be_bytes());
+    encode_record(DOMAIN_SYSTEM, RECORD_SYSTEM, &payload)
+}
+
+pub fn encode_processor(id: u16, utilization_ppm: u32, dispatch_us: u32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(12);
+    payload.extend_from_slice(&id.to_be_bytes());
+    payload.extend_from_slice(&0_u16.to_be_bytes());
+    payload.extend_from_slice(&utilization_ppm.to_be_bytes());
+    payload.extend_from_slice(&dispatch_us.to_be_bytes());
+    encode_record(DOMAIN_PROCESSOR, RECORD_PROCESSOR, &payload)
+}
+
+pub fn encode_storage(allocated: u64, used: u64, rate: u32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(20);
+    payload.extend_from_slice(&allocated.to_be_bytes());
+    payload.extend_from_slice(&used.to_be_bytes());
+    payload.extend_from_slice(&rate.to_be_bytes());
+    encode_record(DOMAIN_STORAGE, RECORD_STORAGE, &payload)
+}
+
+pub fn encode_scheduler(dispatch: u32, eligible: u32, dormant: u32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(12);
+    payload.extend_from_slice(&dispatch.to_be_bytes());
+    payload.extend_from_slice(&eligible.to_be_bytes());
+    payload.extend_from_slice(&dormant.to_be_bytes());
+    encode_record(DOMAIN_USER, RECORD_SCHEDULER, &payload)
+}
+
+pub fn encode_user(id: &str, depth: u32) -> Result<Vec<u8>> {
     if !valid_userid(id) {
-        return None;
+        return Err(Error::new("monitor frame userid is invalid"));
     }
-    Some(MonitorGuest {
-        id: id.to_string(),
-        cpu_time_seconds: (micros as f64) / 1_000_000.0,
-    })
+    let mut payload = vec![b' '; 12];
+    payload[..id.len()].copy_from_slice(id.as_bytes());
+    payload[8..12].copy_from_slice(&depth.to_be_bytes());
+    Ok(encode_record(DOMAIN_USER, RECORD_USER_QUEUE, &payload))
+}
+
+pub fn encode_dasd(device: u16, io_per_sec: u32, bytes_per_sec: u32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(12);
+    payload.extend_from_slice(&device.to_be_bytes());
+    payload.extend_from_slice(&0_u16.to_be_bytes());
+    payload.extend_from_slice(&io_per_sec.to_be_bytes());
+    payload.extend_from_slice(&bytes_per_sec.to_be_bytes());
+    encode_record(DOMAIN_DASD, RECORD_DASD, &payload)
+}
+
+fn seal(mut raw: Vec<u8>) -> Vec<u8> {
+    raw.push(0);
+    let length = u16::try_from(raw.len()).expect("monitor frame length fits in u16");
+    raw[0..2].copy_from_slice(&length.to_be_bytes());
+    let checksum = raw[..raw.len() - 1]
+        .iter()
+        .fold(0_u8, |acc, byte| acc ^ byte);
+    let last = raw.len() - 1;
+    raw[last] = checksum;
+    raw
 }
 
 pub const MONREADER_ABSENT: &str = "\
@@ -213,6 +704,8 @@ mod tests {
         let raw = encode_frame("LINUX1", 1_500_000).unwrap();
         let parsed = parse_frames(&raw);
         assert_eq!(parsed.skipped, 0);
+        assert_eq!(parsed.truncated, 0);
+        assert_eq!(parsed.unknown, 0);
         assert_eq!(parsed.guests[0].id, "LINUX1");
         assert_eq!(parsed.guests[0].cpu_time_seconds, 1.5);
     }
@@ -253,6 +746,200 @@ mod tests {
         let parsed = parse_frames(&[0, 24, MAGIC, 1]);
         assert!(parsed.guests.is_empty());
         assert_eq!(parsed.skipped, 1);
+        assert_eq!(parsed.truncated, 0);
         assert_eq!(parse_frames(&[]).skipped, 0);
+    }
+
+    #[test]
+    fn version_two_domains_round_trip() {
+        let mut raw = encode_system(8, 250_000);
+        raw.extend(encode_processor(2, 500_000, 1_500));
+        raw.extend(encode_storage(1_000, 250, 6));
+        raw.extend(encode_scheduler(4, 7, 9));
+        raw.extend(encode_user("LINUX1", 3).unwrap());
+        raw.extend(encode_dasd(0x0190, 120, 4_096));
+        let parsed = parse_frames(&raw);
+        assert_eq!(parsed.skipped, 0);
+        assert_eq!(parsed.truncated, 0);
+        assert_eq!(parsed.unknown, 0);
+        assert_eq!(parsed.systems[0].cpu_count, 8);
+        assert_eq!(parsed.systems[0].utilization, 0.25);
+        assert_eq!(parsed.processors[0].id, 2);
+        assert_eq!(parsed.processors[0].utilization, 0.5);
+        assert_eq!(parsed.processors[0].dispatch_us, 1_500);
+        assert_eq!(parsed.storage[0].allocated_pages, 1_000);
+        assert_eq!(parsed.storage[0].used_pages, 250);
+        assert_eq!(parsed.storage[0].rate_pages_per_sec, 6);
+        assert_eq!(parsed.schedulers[0].dispatch, 4);
+        assert_eq!(parsed.schedulers[0].eligible, 7);
+        assert_eq!(parsed.schedulers[0].dormant, 9);
+        assert_eq!(parsed.users[0].id, "LINUX1");
+        assert_eq!(parsed.users[0].depth, 3);
+        assert_eq!(parsed.dasd[0].device, 0x0190);
+        assert_eq!(parsed.dasd[0].io_per_sec, 120);
+        assert_eq!(parsed.dasd[0].bytes_per_sec, 4_096);
+    }
+
+    #[test]
+    fn unknown_and_short_frames_do_not_hide_the_next_guest() {
+        let mut raw = encode_record(0x7e, 9, &[]);
+        raw.extend(encode_frame("LINUX1", 1_500_000).unwrap());
+        let parsed = parse_frames(&raw);
+        assert_eq!(parsed.unknown, 1);
+        assert_eq!(parsed.guests.len(), 1);
+        assert_eq!(parsed.guests[0].cpu_time_seconds, 1.5);
+
+        let short = encode_record(DOMAIN_SYSTEM, RECORD_SYSTEM, &[]);
+        assert!(short.len() < SYSTEM_LEN);
+        let mut raw = short;
+        raw.extend(encode_frame("LINUX2", 250_000).unwrap());
+        let parsed = parse_frames(&raw);
+        assert_eq!(parsed.truncated, 1);
+        assert!(parsed.systems.is_empty());
+        assert_eq!(parsed.guests.len(), 1);
+        assert_eq!(parsed.guests[0].id, "LINUX2");
+    }
+
+    #[test]
+    fn a_checksum_failure_does_not_swallow_the_next_frame() {
+        let mut bad = encode_system(8, 250_000);
+        let last = bad.len() - 2;
+        bad[last] ^= 0xff;
+        let mut raw = bad;
+        raw.extend(encode_frame("LINUX1", 1_000_000).unwrap());
+        let parsed = parse_frames(&raw);
+        assert!(parsed.systems.is_empty());
+        assert!(parsed.truncated >= 1);
+        assert_eq!(parsed.guests.len(), 1);
+        assert_eq!(parsed.guests[0].id, "LINUX1");
+    }
+
+    #[test]
+    fn a_bad_userid_inside_a_framed_record_keeps_the_next_frame() {
+        let bad = encode_record(DOMAIN_USER, RECORD_USER_QUEUE, b"BAD ID!!\x00\x00\x00\x03");
+        let mut raw = bad;
+        raw.extend(encode_dasd(0x0A, 1, 2));
+        let parsed = parse_frames(&raw);
+        assert!(parsed.users.is_empty());
+        assert_eq!(parsed.truncated, 1);
+        assert_eq!(parsed.dasd.len(), 1);
+        assert_eq!(parsed.dasd[0].device, 0x0A);
+    }
+
+    #[test]
+    fn every_cut_of_a_processor_frame_still_reaches_the_guest() {
+        let processor = encode_processor(2, 500_000, 1_500);
+        let guest = encode_frame("LINUX1", 1_500_000).unwrap();
+        for cut in 0..=processor.len() {
+            let mut raw = processor[..cut].to_vec();
+            raw.extend_from_slice(&guest);
+            let parsed = parse_frames(&raw);
+            assert!(
+                parsed
+                    .guests
+                    .iter()
+                    .any(|item| item.id == "LINUX1" && item.cpu_time_seconds == 1.5),
+                "cut {cut} hid the guest"
+            );
+        }
+    }
+
+    #[test]
+    fn aligned_prefixes_keep_complete_records_and_partial_cuts_do_not_panic() {
+        let frames = [
+            encode_system(4, 100_000),
+            encode_processor(0, 200_000, 800),
+            encode_storage(10, 4, 1),
+            encode_scheduler(1, 2, 3),
+            encode_user("#SYS", 1).unwrap(),
+            encode_dasd(0x0191, 3, 4),
+            encode_frame("LINUX1", 10).unwrap(),
+        ];
+        let mut all = Vec::new();
+        let mut bounds = vec![0];
+        for frame in &frames {
+            all.extend_from_slice(frame);
+            bounds.push(all.len());
+        }
+        for (count, end) in bounds.iter().enumerate() {
+            let parsed = parse_frames(&all[..*end]);
+            let got = parsed.systems.len()
+                + parsed.processors.len()
+                + parsed.storage.len()
+                + parsed.schedulers.len()
+                + parsed.users.len()
+                + parsed.dasd.len()
+                + parsed.guests.len();
+            assert_eq!(got, count);
+        }
+        for end in 0..=all.len() {
+            let _ = parse_frames(&all[..end]);
+        }
+    }
+
+    #[test]
+    fn randomized_separators_do_not_drop_planted_frames() {
+        let mut state = 0x1234_5678_9abc_def1_u64;
+        let mut raw = Vec::new();
+        let mut expected = Vec::new();
+        for _ in 0..80 {
+            let junk_len = (xorshift(&mut state) % 9) as usize;
+            for _ in 0..junk_len {
+                let mut byte = (xorshift(&mut state) % 256) as u8;
+                if byte == MAGIC {
+                    byte = 0;
+                }
+                raw.push(byte);
+            }
+            let micros = xorshift(&mut state) % 2_000_000;
+            raw.extend(encode_frame("LINUX1", micros).unwrap());
+            expected.push(micros);
+            if xorshift(&mut state) % 2 == 0 {
+                raw.extend(encode_record(
+                    0x7e,
+                    3,
+                    &((xorshift(&mut state) as u32).to_be_bytes()),
+                ));
+            }
+        }
+        let parsed = parse_frames(&raw);
+        assert_eq!(parsed.guests.len(), expected.len());
+        for (guest, micros) in parsed.guests.iter().zip(expected) {
+            assert_eq!(guest.id, "LINUX1");
+            assert_eq!(guest.cpu_time_seconds, micros as f64 / 1_000_000.0);
+        }
+        let mut noise_state = 0x0fed_cba9_8765_4321_u64;
+        for _ in 0..40 {
+            let len = (xorshift(&mut noise_state) % 128) as usize;
+            let noise: Vec<u8> = (0..len)
+                .map(|_| (xorshift(&mut noise_state) % 256) as u8)
+                .collect();
+            let parsed = parse_frames(&noise);
+            assert!(parsed.guests.iter().all(|guest| valid_userid(&guest.id)));
+            assert!(parsed.users.iter().all(|user| valid_userid(&user.id)));
+        }
+    }
+
+    fn xorshift(state: &mut u64) -> u64 {
+        let mut value = *state;
+        value ^= value << 13;
+        value ^= value >> 7;
+        value ^= value << 17;
+        *state = value;
+        value
+    }
+
+    #[test]
+    fn domain_names_parse_and_reject_unknown_entries() {
+        let set = DomainSet::parse("system, processor,dasd").unwrap();
+        assert!(set.system());
+        assert!(set.processor());
+        assert!(set.dasd());
+        assert!(!set.guest());
+        assert_eq!(set.names(), "system,processor,dasd");
+        assert!(DomainSet::parse("all").unwrap().guest());
+        assert!(DomainSet::parse("nope").is_err());
+        assert!(DomainSet::parse("system,system").is_err());
+        assert!(DomainSet::parse("").is_err());
     }
 }

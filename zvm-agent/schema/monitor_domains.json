@@ -1,0 +1,288 @@
+{
+  "format": "synthetic-cp-monitor",
+  "magic": 167,
+  "note": "Synthetic frames for tests. This is not an IBM monitor record, and nothing opens the monitor device.",
+  "temporality": {
+    "cumulative": 2,
+    "delta": 1
+  },
+  "decode": {
+    "name": "zvm.monitor.decode",
+    "type": "gauge",
+    "unit": "{record}",
+    "label": "zvm.monitor.decode.state",
+    "states": ["skipped", "truncated", "unknown", "disabled"]
+  },
+  "histograms": [
+    {
+      "name": "zvm.monitor.dispatch.latency",
+      "type": "histogram",
+      "unit": "s",
+      "description": "CP dispatch latency from synthetic processor frames.",
+      "bounds_seconds": [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0]
+    },
+    {
+      "name": "zvm.agent.scrape.duration",
+      "type": "histogram",
+      "unit": "s",
+      "description": "Wall time spent collecting one guest snapshot.",
+      "bounds_seconds": [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0]
+    }
+  ],
+  "domains": [
+    {
+      "id": 1,
+      "name": "guest",
+      "version": 1,
+      "records": [
+        {
+          "id": 1,
+          "length": 24,
+          "metrics": [
+            {
+              "name": "zvm.monitor.guest.cpu.time",
+              "type": "counter",
+              "unit": "s",
+              "labels": ["zvm.guest.id"]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "name": "system",
+      "version": 2,
+      "records": [
+        {
+          "id": 1,
+          "length": 17,
+          "metrics": [
+            {
+              "name": "zvm.monitor.system.cpu.count",
+              "type": "gauge",
+              "unit": "{cpu}",
+              "labels": []
+            },
+            {
+              "name": "zvm.monitor.system.cpu.utilization",
+              "type": "gauge",
+              "unit": "1",
+              "labels": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "name": "processor",
+      "version": 2,
+      "records": [
+        {
+          "id": 1,
+          "length": 21,
+          "metrics": [
+            {
+              "name": "zvm.monitor.processor.utilization",
+              "type": "gauge",
+              "unit": "1",
+              "labels": ["zvm.processor.id"]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "name": "storage",
+      "version": 2,
+      "records": [
+        {
+          "id": 1,
+          "length": 29,
+          "metrics": [
+            {
+              "name": "zvm.monitor.paging.allocated",
+              "type": "gauge",
+              "unit": "{page}",
+              "labels": []
+            },
+            {
+              "name": "zvm.monitor.paging.used",
+              "type": "gauge",
+              "unit": "{page}",
+              "labels": []
+            },
+            {
+              "name": "zvm.monitor.paging.rate",
+              "type": "gauge",
+              "unit": "{page}/s",
+              "labels": []
+            },
+            {
+              "name": "zvm.monitor.paging.utilization",
+              "type": "gauge",
+              "unit": "1",
+              "labels": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "name": "user",
+      "version": 2,
+      "records": [
+        {
+          "id": 1,
+          "length": 21,
+          "metrics": [
+            {
+              "name": "zvm.monitor.scheduler.queue.depth",
+              "type": "gauge",
+              "unit": "{guest}",
+              "labels": ["zvm.scheduler.queue"]
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "length": 21,
+          "metrics": [
+            {
+              "name": "zvm.monitor.user.queue.depth",
+              "type": "gauge",
+              "unit": "{thread}",
+              "labels": ["zvm.guest.id"]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "name": "dasd",
+      "version": 2,
+      "records": [
+        {
+          "id": 1,
+          "length": 21,
+          "metrics": [
+            {
+              "name": "zvm.monitor.dasd.io",
+              "type": "gauge",
+              "unit": "{io}/s",
+              "labels": ["zvm.device.id"]
+            },
+            {
+              "name": "zvm.monitor.dasd.throughput",
+              "type": "gauge",
+              "unit": "By/s",
+              "labels": ["zvm.device.id"]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "examples": [
+    {
+      "name": "system",
+      "hex": "0011a70210010000000800000003d090ee",
+      "skipped": 0,
+      "truncated": 0,
+      "unknown": 0,
+      "expect": "zvm.monitor.system.cpu.count=8 zvm.monitor.system.cpu.utilization=0.25"
+    },
+    {
+      "name": "processor",
+      "hex": "0015a70211010000000200000007a120000005dcfd",
+      "skipped": 0,
+      "truncated": 0,
+      "unknown": 0,
+      "expect": "zvm.monitor.processor.utilization{zvm.processor.id=2}=0.5 zvm.monitor.dispatch.latency.us=1500"
+    },
+    {
+      "name": "storage",
+      "hex": "001da7021201000000000000000003e800000000000000fa00000006bc",
+      "skipped": 0,
+      "truncated": 0,
+      "unknown": 0,
+      "expect": "zvm.monitor.paging.allocated=1000 zvm.monitor.paging.used=250 zvm.monitor.paging.rate=6 zvm.monitor.paging.utilization=0.25"
+    },
+    {
+      "name": "scheduler",
+      "hex": "0015a70213010000000000040000000700000009a8",
+      "skipped": 0,
+      "truncated": 0,
+      "unknown": 0,
+      "expect": "zvm.monitor.scheduler.queue.depth{zvm.scheduler.queue=dispatch}=4 zvm.monitor.scheduler.queue.depth{zvm.scheduler.queue=eligible}=7 zvm.monitor.scheduler.queue.depth{zvm.scheduler.queue=dormant}=9"
+    },
+    {
+      "name": "user",
+      "hex": "0015a702130200004c494e555831202000000003d5",
+      "skipped": 0,
+      "truncated": 0,
+      "unknown": 0,
+      "expect": "zvm.monitor.user.queue.depth{zvm.guest.id=LINUX1}=3"
+    },
+    {
+      "name": "dasd",
+      "hex": "0015a702140100000190000000000078000010005c",
+      "skipped": 0,
+      "truncated": 0,
+      "unknown": 0,
+      "expect": "zvm.monitor.dasd.io{zvm.device.id=0190}=120 zvm.monitor.dasd.throughput{zvm.device.id=0190}=4096"
+    },
+    {
+      "name": "guest",
+      "hex": "0018a70101010000000000000016e3604c494e5558312020",
+      "skipped": 0,
+      "truncated": 0,
+      "unknown": 0,
+      "expect": "zvm.monitor.guest.cpu.time{zvm.guest.id=LINUX1}=1.5"
+    },
+    {
+      "name": "unknown",
+      "hex": "0009a7027e090000db",
+      "skipped": 0,
+      "truncated": 0,
+      "unknown": 1,
+      "expect": ""
+    },
+    {
+      "name": "unknown-then-guest",
+      "hex": "0009a7027e090000db0018a70101010000000000000016e3604c494e5558312020",
+      "skipped": 0,
+      "truncated": 0,
+      "unknown": 1,
+      "expect": "zvm.monitor.guest.cpu.time{zvm.guest.id=LINUX1}=1.5"
+    },
+    {
+      "name": "short-then-guest",
+      "hex": "0009a70210010000bd0018a70101010000000000000016e3604c494e5558312020",
+      "skipped": 0,
+      "truncated": 1,
+      "unknown": 0,
+      "expect": "zvm.monitor.guest.cpu.time{zvm.guest.id=LINUX1}=1.5"
+    },
+    {
+      "name": "prefix-then-guest",
+      "hex": "0011a7020018a70101010000000000000016e3604c494e5558312020",
+      "skipped": 0,
+      "truncated": 1,
+      "unknown": 0,
+      "expect": "zvm.monitor.guest.cpu.time{zvm.guest.id=LINUX1}=1.5"
+    },
+    {
+      "name": "rich",
+      "hex": "0011a70210010000000800000003d090ee0009a7027e090000db0015a70211010000000200000007a120000005dcfd0018a70101010000000000000016e3604c494e5558312020",
+      "skipped": 0,
+      "truncated": 0,
+      "unknown": 1,
+      "expect": "zvm.monitor.system.cpu.count=8 zvm.monitor.system.cpu.utilization=0.25 zvm.monitor.processor.utilization{zvm.processor.id=2}=0.5 zvm.monitor.dispatch.latency.us=1500 zvm.monitor.guest.cpu.time{zvm.guest.id=LINUX1}=1.5"
+    }
+  ]
+}
