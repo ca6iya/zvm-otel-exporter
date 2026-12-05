@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 
+from zvm_otel_exporter.batch import ExporterStats
 from zvm_otel_exporter.collector import Collector
 from zvm_otel_exporter.config import Config
 from zvm_otel_exporter.events import emit_log_records
@@ -24,6 +26,7 @@ class ExporterApp:
         self.config = config
         self.stop = threading.Event()
         self.store = SnapshotStore()
+        self.stats = ExporterStats()
         self.client = FeilongClient(config.feilong, config.secrets())
         self.collector = Collector(self.client, config)
         self.httpd: ExporterHTTPServer | None = None
@@ -40,6 +43,7 @@ class ExporterApp:
                 self.store,
                 interval_ms,
                 self.collector.identity.resource_attributes(),
+                self.stats,
             )
             log.info(
                 "OTLP export enabled protocol=%s",
@@ -52,7 +56,9 @@ class ExporterApp:
                 )
         self._publish()
         if self.config.prometheus_enabled:
-            self.httpd = serve(self.config.server.listen, self.config.server.port, self.store)
+            self.httpd = serve(
+                self.config.server.listen, self.config.server.port, self.store, self.stats
+            )
             log.info(
                 "Prometheus endpoint http://%s:%s/metrics",
                 self.config.server.listen,
@@ -74,6 +80,7 @@ class ExporterApp:
                 self.store,
                 export_interval_ms=3_600_000,
                 resource_attributes=self.collector.identity.resource_attributes(),
+                stats=self.stats,
             )
             if self.config.events.enabled:
                 self._logs = start_logs(
@@ -88,7 +95,7 @@ class ExporterApp:
         if self.config.prometheus_enabled:
             import sys
 
-            sys.stdout.buffer.write(render_prometheus(snapshot))
+            sys.stdout.buffer.write(render_prometheus(snapshot, self.stats))
         self.shutdown()
         return 0 if snapshot.up else 1
 
@@ -113,7 +120,11 @@ class ExporterApp:
         self.client.close()
 
     def _publish(self):
-        snapshot = self.collector.collect()
+        started = time.perf_counter()
+        try:
+            snapshot = self.collector.collect()
+        finally:
+            self.stats.set_scrape_duration(time.perf_counter() - started)
         self.store.update(snapshot)
         if self._logs is not None and self.collector.events.records:
             emit_log_records(self._logs.logger, self.collector.events.records)
