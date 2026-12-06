@@ -32,12 +32,19 @@ fn reload_keeps_health_counters_and_queued_batches() {
         flush_interval: Duration::from_secs(10),
         temporality: Temporality::Cumulative,
         domains: DomainSet::all(),
+        headers: vec![zvm_agent::otlp::Header::parse("X-Scope", "before").unwrap()],
+        ca_file: None,
+        timeout: Duration::from_secs(10),
     };
     let overlay = parse_overlay(
         &current,
-        "batch_size = 1\ntemporality = delta\ndomains = system,processor\n",
+        "batch_size = 1\ntemporality = delta\ndomains = system,processor\ntimeout_ms = 1500\nheader.Authorization = bearer-env:ZVM_AGENT_OTLP_TOKEN\n",
     )
     .unwrap();
+    assert_eq!(overlay.settings.timeout, Duration::from_millis(1500));
+    assert_eq!(overlay.settings.headers.len(), 1);
+    assert_eq!(overlay.settings.headers[0].name, "Authorization");
+    assert!(overlay.settings.ca_file.is_none());
     ring.set_capacity(overlay.settings.batch_size);
     assert_eq!(overlay.settings.temporality, Temporality::Delta);
     assert!(overlay.settings.domains.system());

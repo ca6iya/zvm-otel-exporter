@@ -311,6 +311,9 @@ class QueuedMetricExporter(MetricExporter):
             log.warning("OTLP queue dropped %s samples", dropped)
         return MetricExportResult.SUCCESS
 
+    def set_timeout_millis(self, timeout_millis: int) -> None:
+        self._timeout_millis = max(1, int(timeout_millis))
+
     def force_flush(self, timeout_millis: float = 10_000) -> bool:
         return self._queue.wait_until_empty(timeout_millis / 1000.0)
 

@@ -219,6 +219,8 @@ Precedence is the YAML file, then environment variables, then CLI flags. A later
 | OTLP endpoint | `--otlp-endpoint` | `ZVM_EXPORTER_OTLP_ENDPOINT` | required when OTLP is on |
 | OTLP protocol | `--otlp-protocol grpc\|http` | `ZVM_EXPORTER_OTLP_PROTOCOL` | `grpc` |
 | OTLP headers | `--otlp-header Key=Value` | `ZVM_EXPORTER_OTLP_HEADERS` | none |
+| OTLP CA bundle | `--otlp-ca-file` | `ZVM_EXPORTER_OTLP_CA_FILE` | system trust |
+| OTLP timeout | `--otlp-timeout` | `ZVM_EXPORTER_OTLP_TIMEOUT` | 10 seconds |
 | OTLP insecure | `--otlp-insecure` | `ZVM_EXPORTER_OTLP_INSECURE` | `false` |
 | Log level | `--log-level` | `ZVM_EXPORTER_LOG_LEVEL` | `INFO` |
 | Feilong collection | `--feilong` / `--no-feilong` | `ZVM_EXPORTER_FEILONG_ENABLED` | `true` |
@@ -229,7 +231,7 @@ Precedence is the YAML file, then environment variables, then CLI flags. A later
 | vmcp timeout | `--vmcp-timeout` | `ZVM_EXPORTER_VMCP_TIMEOUT` | 5 seconds, maximum 10 |
 | vmcp host label | `--vmcp-host-name` | `ZVM_EXPORTER_VMCP_HOST_NAME` | Feilong host name, else `local` |
 
-`ZVM_EXPORTER_OTLP_HEADERS` is either a JSON object or comma-separated `Key=Value` pairs. Use JSON when a value contains a comma. Each collector can be toggled with `ZVM_EXPORTER_COLLECTOR_<NAME>`, for example `ZVM_EXPORTER_COLLECTOR_PCIF=true`.
+`ZVM_EXPORTER_OTLP_HEADERS` is either a JSON object or comma-separated `Key=Value` pairs. Use JSON when a value contains a comma. A value of `bearer-env:VARIABLE` sends `Bearer` plus the current value of that variable, and `env:VARIABLE` sends the variable unchanged. The token stays in the environment. `SIGHUP` reads the config file again and applies the header list, the timeout, and the CA bundle on the next export. An export that has already started finishes with the settings it began with. Each collector can be toggled with `ZVM_EXPORTER_COLLECTOR_<NAME>`, for example `ZVM_EXPORTER_COLLECTOR_PCIF=true`.
 
 Disk pool names use Feilong's `TYPE:name` form, such as `ECKD:eckdpool1`. With an empty list the exporter calls `GET /host/diskpool` once and lets Feilong use the pool from its own configuration. The `zvm.disk.pool` label is the name you configured, or the pool name embedded in a details response, or `default` when neither is present.
 
@@ -437,7 +439,7 @@ zvm-otel-exporter \
   --otlp-endpoint http://otel-collector:4317
 ```
 
-An `http://` gRPC endpoint is exported without TLS. Use an `https://` endpoint for a collector that presents a certificate, and set `ZVM_EXPORTER_OTLP_INSECURE=false`.
+An `http://` gRPC endpoint is exported without TLS. Use an `https://` endpoint for a collector that presents a certificate, and set `ZVM_EXPORTER_OTLP_INSECURE=false`. `otlp.ca_file` or `--otlp-ca-file` is the PEM bundle used to verify that certificate for both gRPC and HTTP.
 
 For OTLP/HTTP, a base URL such as `http://otel-collector:4318` is sent to `http://otel-collector:4318/v1/metrics`. A URL that already ends in `/v1/metrics` is left alone.
 

@@ -61,6 +61,12 @@ fn run(args: Vec<String>) -> Result<()> {
     let mut config_path = None;
     let mut temporality = Temporality::Cumulative;
     let mut domains = DomainSet::all();
+    let mut headers = Vec::new();
+    let mut ca_file = None;
+    let mut generate = None;
+    let mut replay = None;
+    let mut seed = 1_u64;
+    let mut seed_set = false;
     let mut export = ExportOptions {
         queue_size: 8,
         backoff_initial: Duration::from_secs(1),
@@ -88,6 +94,12 @@ fn run(args: Vec<String>) -> Result<()> {
             "--hypfs" => paths.hypfs = need(&args, &mut index, arg)?.into(),
             "--monitor-file" => paths.monitor_file = Some(need(&args, &mut index, arg)?.into()),
             "--monitor-frames" => paths.monitor_frames = Some(need(&args, &mut index, arg)?.into()),
+            "--replay" => replay = Some(need(&args, &mut index, arg)?),
+            "--generate-frames" => generate = Some(need(&args, &mut index, arg)?),
+            "--seed" => {
+                seed = whole(&need(&args, &mut index, arg)?, "--seed")?;
+                seed_set = true;
+            }
             "--host-name" => paths.host_name = need(&args, &mut index, arg)?,
             "--system-name" => paths.system_name = need(&args, &mut index, arg)?,
             "--guest-name" => paths.guest_name = need(&args, &mut index, arg)?,
@@ -106,6 +118,14 @@ fn run(args: Vec<String>) -> Result<()> {
                 let seconds = whole(&need(&args, &mut index, arg)?, "--otlp-timeout")?;
                 export.post_timeout = Duration::from_secs(seconds);
             }
+            "--otlp-header" => {
+                let raw = need(&args, &mut index, arg)?;
+                let (name, value) = raw.split_once('=').ok_or_else(|| {
+                    Error::new("--otlp-header must be Name=value or Name=bearer-env:VARIABLE")
+                })?;
+                headers.push(otlp::Header::parse(name, value)?);
+            }
+            "--otlp-ca-file" => ca_file = Some(need(&args, &mut index, arg)?),
             "--flush-timeout" => {
                 let seconds = whole(&need(&args, &mut index, arg)?, "--flush-timeout")?;
                 export.flush_timeout = Duration::from_secs(seconds);
@@ -124,10 +144,37 @@ fn run(args: Vec<String>) -> Result<()> {
         }
         index += 1;
     }
+    if seed_set && (seed == 0 || generate.is_none()) {
+        return Err(Error::new(
+            "--seed must be at least 1 and requires --generate-frames",
+        ));
+    }
+    if let Some(path) = &generate {
+        let bytes = zvm_agent::monitor::synthetic_capture(seed);
+        std::fs::write(path, &bytes).map_err(|_| Error::new(format!("cannot write {path}")))?;
+        eprintln!("zvm-agent: wrote {} monitor bytes to {path}", bytes.len());
+        if replay.is_none() {
+            return Ok(());
+        }
+    }
+    if replay.is_some() && (paths.monitor_file.is_some() || paths.monitor_frames.is_some()) {
+        return Err(Error::new(
+            "--replay replaces --monitor-file and --monitor-frames",
+        ));
+    }
+    if let Some(path) = replay {
+        paths.monitor_frames = Some(path.into());
+    }
     if paths.monitor_file.is_some() && paths.monitor_frames.is_some() {
         return Err(Error::new(
             "pass either --monitor-file or --monitor-frames, not both",
         ));
+    }
+    if let Some(path) = &ca_file {
+        if !Path::new(path).is_file() {
+            return Err(Error::new(format!("CA bundle not found: {path}")));
+        }
+        otlp::validate_ca_bundle(path)?;
     }
     if export.queue_size == 0 || export.queue_size > 1024 {
         return Err(Error::new("--queue-size must be from 1 to 1024"));
@@ -146,6 +193,9 @@ fn run(args: Vec<String>) -> Result<()> {
         flush_interval: interval.unwrap_or(Duration::from_secs(10)),
         temporality,
         domains,
+        headers,
+        ca_file,
+        timeout: export.post_timeout,
     };
     if let Some(path) = &config_path {
         let overlay = config::load_file(Path::new(path), &live)?;
@@ -227,12 +277,11 @@ fn run(args: Vec<String>) -> Result<()> {
             next_scrape = Instant::now() + pause;
         }
         if once || interval.is_none() {
-            if let Some(endpoint) = live.endpoint.clone() {
+            if let Some(target) = live.export_target() {
                 flush(
                     &mut ring,
-                    &endpoint,
+                    &target,
                     &mut backoff,
-                    export.post_timeout,
                     export.flush_timeout,
                     &stats,
                     true,
@@ -241,9 +290,9 @@ fn run(args: Vec<String>) -> Result<()> {
             drop(health_server);
             return Ok(());
         }
-        if let Some(endpoint) = live.endpoint.clone() {
+        if let Some(target) = live.export_target() {
             if Instant::now() >= next_export {
-                let failed = send_ready(&mut ring, &endpoint, export.post_timeout, &stats);
+                let failed = send_ready(&mut ring, &target, &stats);
                 if failed {
                     let delay = backoff.next();
                     next_export = Instant::now() + delay;
@@ -264,12 +313,11 @@ fn run(args: Vec<String>) -> Result<()> {
         };
         sleep_until(wake);
     }
-    if let Some(endpoint) = live.endpoint.clone() {
+    if let Some(target) = live.export_target() {
         flush(
             &mut ring,
-            &endpoint,
+            &target,
             &mut backoff,
-            export.post_timeout,
             export.flush_timeout,
             &stats,
             false,
@@ -279,11 +327,11 @@ fn run(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-fn send_ready(ring: &mut Ring, endpoint: &str, post_timeout: Duration, stats: &Stats) -> bool {
-    let deadline = Instant::now() + post_timeout;
+fn send_ready(ring: &mut Ring, target: &otlp::ExportTarget, stats: &Stats) -> bool {
+    let deadline = Instant::now() + target.timeout;
     let progress = queue::export_queued(
         ring,
-        |body| otlp::post_metrics(endpoint, body, post_timeout),
+        |body| otlp::post_export(target, body),
         signals::stop_requested,
         deadline,
     );
@@ -295,16 +343,17 @@ fn send_ready(ring: &mut Ring, endpoint: &str, post_timeout: Duration, stats: &S
 
 fn flush(
     ring: &mut Ring,
-    endpoint: &str,
+    target: &otlp::ExportTarget,
     backoff: &mut Backoff,
-    post_timeout: Duration,
     flush_timeout: Duration,
     stats: &Stats,
     strict: bool,
 ) -> Result<()> {
     let deadline = Instant::now() + flush_timeout;
     while !ring.is_empty() && Instant::now() < deadline {
-        let slice = post_timeout.min(deadline.saturating_duration_since(Instant::now()));
+        let slice = target
+            .timeout
+            .min(deadline.saturating_duration_since(Instant::now()));
         if slice.is_zero() {
             break;
         }
@@ -315,7 +364,9 @@ fn flush(
                 if remaining.is_zero() {
                     return Err(Error::new("flush deadline reached"));
                 }
-                otlp::post_metrics(endpoint, body, post_timeout.min(remaining))
+                let mut limited = target.clone();
+                limited.timeout = target.timeout.min(remaining);
+                otlp::post_export(&limited, body)
             },
             || false,
             deadline,
@@ -384,11 +435,13 @@ fn reload_config(
             *pause = live.flush_interval;
             paths.domains = live.domains;
             eprintln!(
-                "zvm-agent: reloaded config (batch {}, interval {}ms, {}, domains {})",
+                "zvm-agent: reloaded config (batch {}, interval {}ms, {}, domains {}, headers {}, timeout {}ms)",
                 live.batch_size,
                 live.flush_interval.as_millis(),
                 live.temporality.name(),
-                live.domains.names()
+                live.domains.names(),
+                live.headers.len(),
+                live.timeout.as_millis()
             );
         }
         Err(err) => eprintln!("zvm-agent: config reload failed: {err}"),
@@ -442,12 +495,14 @@ zvm-agent reads this Linux guest and exports OTLP metrics.
 
   zvm-agent [--once] [--print] [--otlp-endpoint http://host:4318]
             [--interval SECONDS] [--otlp-timeout SECONDS]
+            [--otlp-header Name=value] [--otlp-ca-file PATH]
             [--queue-size N] [--backoff-initial-ms N] [--backoff-max-ms N]
             [--flush-timeout SECONDS] [--health-addr HOST:PORT]
             [--config PATH] [--temporality cumulative|delta]
             [--domains guest,system,processor,storage,user,dasd]
             [--proc-root PATH] [--sysinfo PATH] [--hypfs PATH]
             [--monitor-file PATH] [--monitor-frames PATH]
+            [--replay FILE] [--generate-frames FILE] [--seed N]
             [--host-name NAME] [--system-name NAME] [--guest-name USERID]
   zvm-agent contract
 
@@ -462,9 +517,22 @@ Neither input reads /dev/monreader. --monreader is rejected.
 OTLP batches sit in a bounded queue. A collector that is down is retried
 with exponential backoff. SIGTERM and SIGINT flush that queue before exit.
 SIGHUP reloads --config (endpoint, batch size, flush interval, temporality,
-and enabled domains) without dropping batches already queued and without
-restarting /healthz. --temporality is cumulative or delta. Histograms use
-explicit buckets. Cumulative is the default.
+enabled domains, headers, CA bundle, and timeout) without dropping batches
+already queued and without restarting /healthz. A request that has started
+keeps the headers and timeout it copied at the start. --temporality is
+cumulative or delta. Histograms use explicit buckets. Cumulative is the default.
+
+--otlp-endpoint accepts http:// and https://. https:// verifies the collector
+with the CA bundle from --otlp-ca-file or ca_file in --config, or with the
+public roots when no bundle is set. --otlp-header is Name=value. A value of
+env:VARIABLE or bearer-env:VARIABLE is read from the environment when the
+request is sent, so the token is not stored in the config file. The same keys
+in --config are header.Name, ca_file, and timeout_ms.
+
+--replay FILE reads a binary capture and runs one export unless --interval is
+set. --generate-frames FILE writes a deterministic capture of every decoded
+domain. --seed selects that capture and defaults to 1. --replay does not open
+/dev/monreader.
 
 zvm.linux.cpu.time is /proc/stat. zvm.linux.hypfs.guest.cpu.time is DIAG 2FC.
 zvm.monitor.guest.cpu.time is the fixture or the synthetic frames.

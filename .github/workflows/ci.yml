@@ -41,6 +41,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.83.0
         with:
           components: rustfmt
+      - name: Install TLS headers
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config
       - name: Test the in-process reader
         run: |
           cargo fmt --manifest-path zvm-agent/Cargo.toml --check
