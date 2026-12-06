@@ -11,7 +11,7 @@
     "type": "gauge",
     "unit": "{record}",
     "label": "zvm.monitor.decode.state",
-    "states": ["skipped", "truncated", "unknown", "disabled"]
+    "states": ["skipped", "truncated", "unknown", "disabled", "cardinality"]
   },
   "histograms": [
     {

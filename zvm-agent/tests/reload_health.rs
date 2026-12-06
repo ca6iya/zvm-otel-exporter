@@ -20,7 +20,7 @@ fn reload_keeps_health_counters_and_queued_batches() {
     stats.set_scrape_ns(250_000_000);
     stats.add_exported(4);
     stats.set_depth(2);
-    let server = health::spawn("127.0.0.1:0", Arc::clone(&stats)).unwrap();
+    let server = health::spawn("127.0.0.1:0", Arc::clone(&stats), true).unwrap();
     let mut ring = Ring::new(4);
     ring.push(Batch {
         body: "queued".to_string(),
@@ -35,6 +35,9 @@ fn reload_keeps_health_counters_and_queued_batches() {
         headers: vec![zvm_agent::otlp::Header::parse("X-Scope", "before").unwrap()],
         ca_file: None,
         timeout: Duration::from_secs(10),
+        protocol: zvm_agent::otlp::Protocol::Http,
+        max_series: 4096,
+        metrics: true,
     };
     let overlay = parse_overlay(
         &current,

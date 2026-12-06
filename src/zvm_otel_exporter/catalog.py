@@ -518,6 +518,23 @@ CATALOG: dict[str, MetricDef] = {
 }
 
 
+def schema_document() -> dict[str, object]:
+    """JSON catalog written by ``--dump-schema``."""
+
+    return {
+        "metrics": [
+            {
+                "name": item.name,
+                "type": item.type,
+                "unit": item.unit,
+                "description": item.description,
+                "labels": list(item.labels),
+            }
+            for item in CATALOG.values()
+        ]
+    }
+
+
 def prometheus_label(name: str) -> str:
     """Translate an OTel attribute key to a Prometheus label name."""
 
