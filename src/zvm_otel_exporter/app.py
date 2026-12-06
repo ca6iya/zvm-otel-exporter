@@ -6,15 +6,16 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 
 from zvm_otel_exporter.batch import ExporterStats
 from zvm_otel_exporter.collector import Collector
-from zvm_otel_exporter.config import Config, ConfigError, load_config
+from zvm_otel_exporter.config import Config, load_config
 from zvm_otel_exporter.events import emit_log_records
 from zvm_otel_exporter.feilong import FeilongClient
-from zvm_otel_exporter.otel import SnapshotStore, start_logs, start_otel
+from zvm_otel_exporter.otel import SnapshotStore, _shutdown_quiet, start_logs, start_otel
 from zvm_otel_exporter.prometheus import render_prometheus
 from zvm_otel_exporter.server import ExporterHTTPServer, serve
 
@@ -79,33 +80,40 @@ class ExporterApp:
     def reload_config(self) -> None:
         """Re-read OTLP headers, timeout, and CA without touching the queue."""
 
-        path = getattr(self._args, "config", None) if self._args is not None else None
+        path = self._config_path()
         if not path:
             log.info("SIGHUP ignored; pass --config to enable reload")
             return
+        metric = None
+        logs = None
         try:
             loaded = load_config(self._args)
-        except ConfigError as exc:
-            log.error("config reload failed: %s", exc)
+            if self._otel is not None:
+                metric = self._otel.prepare(loaded.otlp)
+            if self._logs is not None:
+                logs = self._logs.prepare(loaded.otlp)
+        except Exception as exc:
+            _shutdown_quiet(metric)
+            _shutdown_quiet(logs)
+            log.error("config reload failed for %s (%s)", path, type(exc).__name__)
             return
         if self._otel is not None:
-            try:
-                self._otel.apply(loaded.otlp)
-            except ConfigError as exc:
-                log.error("config reload failed: %s", exc)
-                return
+            self._otel.install(metric, loaded.otlp)
         if self._logs is not None:
-            try:
-                self._logs.apply(loaded.otlp)
-            except ConfigError as exc:
-                log.error("config reload failed: %s", exc)
-                return
+            self._logs.install(logs, loaded.otlp)
         log.info(
             "reloaded OTLP config timeout=%s headers=%s ca=%s",
             loaded.otlp.timeout,
             len(loaded.otlp.headers),
             "set" if loaded.otlp.ca_file else "unset",
         )
+
+    def _config_path(self) -> str | None:
+        path = getattr(self._args, "config", None) if self._args is not None else None
+        if path:
+            return str(path)
+        env_path = os.environ.get("ZVM_EXPORTER_CONFIG", "").strip()
+        return env_path or None
 
     def run_once(self) -> int:
         """Collect once, flush OTLP, and write Prometheus text to stdout."""

@@ -203,6 +203,23 @@ pub fn post_export(target: &ExportTarget, body: &str) -> Result<()> {
         url.port,
         deadline.saturating_duration_since(Instant::now()),
     )?;
+    let request = request_bytes(&url, body, &headers);
+    if url.https {
+        let mut tls = tls_wrap(&url.host, stream, target.ca_file.as_deref())?;
+        arm_timeout(tls.get_mut(), deadline)?;
+        tls.write_all(&request).map_err(map_write_error(true))?;
+        arm_timeout(tls.get_mut(), deadline)?;
+        let response = read_response(&mut tls, deadline)?;
+        return accept_response(&response);
+    }
+    arm_timeout(&stream, deadline)?;
+    stream.write_all(&request).map_err(map_write_error(false))?;
+    arm_timeout(&stream, deadline)?;
+    let response = read_response(&mut stream, deadline)?;
+    accept_response(&response)
+}
+
+fn arm_timeout(stream: &TcpStream, deadline: Instant) -> Result<()> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(Error::new("OTLP export timed out"));
@@ -213,16 +230,24 @@ pub fn post_export(target: &ExportTarget, body: &str) -> Result<()> {
     stream
         .set_write_timeout(Some(remaining))
         .map_err(|_| Error::new("cannot set write timeout"))?;
-    let request = request_bytes(&url, body, &headers);
-    if url.https {
-        let mut tls = tls_wrap(&url.host, stream, target.ca_file.as_deref())?;
-        tls.write_all(&request).map_err(map_write_error(true))?;
-        let response = read_response(&mut tls, deadline)?;
-        return accept_response(&response);
+    Ok(())
+}
+
+pub fn validate_ca_bundle(path: &str) -> Result<()> {
+    let pem = std::fs::read_to_string(path)
+        .map_err(|_| Error::new(format!("cannot read CA bundle {path}")))?;
+    if pem.len() > 1024 * 1024 {
+        return Err(Error::new(format!("CA bundle {path} is too large")));
     }
-    stream.write_all(&request).map_err(map_write_error(false))?;
-    let response = read_response(&mut stream, deadline)?;
-    accept_response(&response)
+    let certs = pem_certificates(&pem);
+    if certs.is_empty() {
+        return Err(Error::new(format!("CA bundle {path} is not valid PEM")));
+    }
+    for cert in certs {
+        native_tls::Certificate::from_pem(cert.as_bytes())
+            .map_err(|_| Error::new(format!("CA bundle {path} is not valid PEM")))?;
+    }
+    Ok(())
 }
 
 fn map_write_error(https: bool) -> impl Fn(std::io::Error) -> Error {
@@ -846,6 +871,7 @@ mod tests {
                 let _ = stream.write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
+                let _ = stream.shutdown();
                 let _ = tx.send(String::from_utf8_lossy(&got).into_owned());
             }
         });

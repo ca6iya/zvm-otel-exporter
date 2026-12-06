@@ -4,21 +4,46 @@
 
 from __future__ import annotations
 
+import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
+from zvm_otel_exporter.app import ExporterApp
 from zvm_otel_exporter.config import ConfigError, OtlpConfig, load_config, resolve_headers
 from zvm_otel_exporter.models import Sample, Snapshot
 from zvm_otel_exporter.otel import SnapshotStore, build_metric_exporter, start_otel
 
 
+def _write_ca(path: Path) -> None:
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            str(path.with_suffix(".key")),
+            "-out",
+            str(path),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=test-ca",
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+
 def test_bearer_token_is_read_from_the_environment(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("ZVM_EXPORTER_OTLP_BEARER", "unit-test-token")
     ca = tmp_path / "ca.pem"
-    ca.write_text("placeholder\n", encoding="utf-8")
+    _write_ca(ca)
     path = tmp_path / "config.yaml"
     path.write_text(
         "\n".join(
@@ -44,10 +69,34 @@ def test_bearer_token_is_read_from_the_environment(monkeypatch, tmp_path: Path) 
     assert config.otlp.headers["Authorization"] == "bearer-env:ZVM_EXPORTER_OTLP_BEARER"
     assert "unit-test-token" not in repr(config)
     assert resolve_headers(config.otlp.headers)["Authorization"] == "Bearer unit-test-token"
-    exporter = build_metric_exporter(config.otlp)
-    assert exporter._client._headers["authorization"] == "Bearer unit-test-token"
-    assert exporter._client._timeout == 4
-    assert exporter._client._transport._session.verify == str(ca)
+    assert config.otlp.timeout == 4
+    assert config.otlp.ca_file == str(ca)
+    build_metric_exporter(config.otlp)
+
+
+def test_a_non_pem_ca_bundle_is_rejected(tmp_path: Path) -> None:
+    ca = tmp_path / "ca.pem"
+    ca.write_text("not a certificate\n", encoding="utf-8")
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "\n".join(
+            [
+                "feilong:",
+                "  url: https://feilong.example:8080",
+                "  admin_token: file-token-value",
+                "exporters:",
+                "  otlp: true",
+                "otlp:",
+                "  endpoint: https://collector.example:4318",
+                "  protocol: http",
+                f"  ca_file: {ca}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="PEM") as raised:
+        load_config(type("Args", (), {"config": str(path)})(), environ={})
+    assert "not a certificate" not in str(raised.value)
 
 
 def test_missing_bearer_variable_names_only_the_variable() -> None:
@@ -73,10 +122,129 @@ def test_grpc_exporter_accepts_a_ca_bundle_and_headers(monkeypatch, tmp_path: Pa
         timeout=3,
         ca_file=str(ca),
     )
-    exporter = build_metric_exporter(config)
-    assert exporter._headers == (("Authorization", "Bearer unit-test-token"),)
-    assert exporter._credentials is not None
-    assert exporter._insecure is False
+    build_metric_exporter(config)
+
+
+def test_grpc_sends_a_lowercase_authorization_header(monkeypatch) -> None:
+    monkeypatch.setenv("ZVM_EXPORTER_OTLP_BEARER", "unit-test-token")
+    import grpc
+    from opentelemetry.proto.collector.metrics.v1 import (
+        metrics_service_pb2,
+        metrics_service_pb2_grpc,
+    )
+
+    class _Servicer(metrics_service_pb2_grpc.MetricsServiceServicer):
+        def __init__(self) -> None:
+            self.metadata: dict[str, str] = {}
+
+        def Export(self, request, context):  # noqa: ANN001, N802
+            del request
+            self.metadata = {item.key: item.value for item in context.invocation_metadata()}
+            return metrics_service_pb2.ExportMetricsServiceResponse()
+
+    servicer = _Servicer()
+    server = grpc.server(
+        __import__("concurrent.futures", fromlist=["ThreadPoolExecutor"]).ThreadPoolExecutor(
+            max_workers=2
+        )
+    )
+    metrics_service_pb2_grpc.add_MetricsServiceServicer_to_server(servicer, server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    config = OtlpConfig(
+        enabled=True,
+        endpoint=f"http://127.0.0.1:{port}",
+        protocol="grpc",
+        headers={"Authorization": "bearer-env:ZVM_EXPORTER_OTLP_BEARER"},
+        insecure=True,
+        timeout=5,
+    )
+    store = SnapshotStore()
+    store.update(
+        Snapshot(
+            samples=(Sample("zvm.exporter.up", 1.0, {}),),
+            up=True,
+            stale=False,
+            scraped_at=1,
+        )
+    )
+    runtime = start_otel(config, store, export_interval_ms=3_600_000)
+    try:
+        assert runtime.force_flush()
+    finally:
+        runtime.shutdown()
+        server.stop(0)
+    assert servicer.metadata.get("authorization") == "Bearer unit-test-token"
+
+
+def test_each_export_rereads_the_bearer_token(monkeypatch) -> None:
+    monkeypatch.setenv("ZVM_EXPORTER_OTLP_BEARER", "alpha-token")
+    server = _Hold()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    config = OtlpConfig(
+        enabled=True,
+        endpoint=f"http://127.0.0.1:{port}",
+        protocol="http",
+        headers={"Authorization": "bearer-env:ZVM_EXPORTER_OTLP_BEARER"},
+        insecure=True,
+        timeout=8,
+    )
+    store = SnapshotStore()
+    store.update(
+        Snapshot(
+            samples=(Sample("zvm.exporter.up", 1.0, {}),),
+            up=True,
+            stale=False,
+            scraped_at=1,
+        )
+    )
+    runtime = start_otel(config, store, export_interval_ms=3_600_000)
+    try:
+
+        def flush() -> None:
+            assert runtime.force_flush()
+
+        worker = threading.Thread(target=flush)
+        worker.start()
+        assert server.started.wait(5)
+        monkeypatch.setenv("ZVM_EXPORTER_OTLP_BEARER", "beta-token")
+        server.release.set()
+        worker.join(5)
+        assert runtime.force_flush()
+    finally:
+        server.release.set()
+        runtime.shutdown()
+        server.shutdown()
+        server.server_close()
+    assert server.authorizations[0] == "Bearer alpha-token"
+    assert server.authorizations[-1] == "Bearer beta-token"
+
+
+def test_reload_reads_the_env_config_path(monkeypatch, tmp_path: Path, caplog) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "\n".join(
+            [
+                "feilong:",
+                "  enabled: false",
+                "vmcp:",
+                "  enabled: true",
+                "exporters:",
+                "  prometheus: true",
+                "  otlp: false",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ZVM_EXPORTER_CONFIG", str(path))
+    config = load_config(type("Args", (), {})(), environ={"ZVM_EXPORTER_CONFIG": str(path)})
+    app = ExporterApp(config, type("Args", (), {})())
+    with caplog.at_level("INFO", logger="zvm_otel_exporter.app"):
+        app.reload_config()
+    assert "SIGHUP ignored" not in caplog.text
+    assert "reloaded OTLP config" in caplog.text
 
 
 def test_reload_waits_until_the_active_export_finishes(monkeypatch) -> None:

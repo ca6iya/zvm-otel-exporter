@@ -174,6 +174,7 @@ fn run(args: Vec<String>) -> Result<()> {
         if !Path::new(path).is_file() {
             return Err(Error::new(format!("CA bundle not found: {path}")));
         }
+        otlp::validate_ca_bundle(path)?;
     }
     if export.queue_size == 0 || export.queue_size > 1024 {
         return Err(Error::new("--queue-size must be from 1 to 1024"));

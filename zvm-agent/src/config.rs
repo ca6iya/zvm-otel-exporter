@@ -15,7 +15,7 @@ use std::time::Duration;
 use crate::error::{Error, Result};
 use crate::histogram::Temporality;
 use crate::monitor::DomainSet;
-use crate::otlp::{check_endpoint, ExportTarget, Header};
+use crate::otlp::{self, check_endpoint, ExportTarget, Header};
 
 const CONFIG_CAP: usize = 64 * 1024;
 const MAX_INTERVAL_MS: u64 = 86_400_000;
@@ -193,6 +193,8 @@ fn parse_ca(value: &str, line_no: usize) -> Result<Option<String>> {
             line_no + 1
         )));
     }
+    otlp::validate_ca_bundle(value)
+        .map_err(|err| Error::new(format!("config line {}: {err}", line_no + 1)))?;
     Ok(Some(value.to_string()))
 }
 

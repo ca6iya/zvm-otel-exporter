@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -260,8 +261,8 @@ def validate(config: Config) -> None:
             errors.append("OTLP protocol must be grpc or http")
         if config.otlp.timeout <= 0:
             errors.append("OTLP timeout must be positive")
-        if config.otlp.ca_file and not Path(config.otlp.ca_file).is_file():
-            errors.append(f"OTLP CA file not found: {config.otlp.ca_file}")
+        if config.otlp.ca_file:
+            errors.extend(_ca_errors(config.otlp.ca_file))
         errors.extend(_header_errors(config.otlp.headers))
     if not 1 <= config.otlp.queue_size <= 1024:
         errors.append("OTLP queue size must be from 1 to 1024")
@@ -296,9 +297,16 @@ def _apply_file(config: Config, path: Path) -> Config:
     if not path.is_file():
         raise ConfigError(f"config file not found: {path}")
     try:
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise ConfigError(f"could not read {path}") from None
+    try:
+        loaded = yaml.safe_load(text)
     except yaml.YAMLError as exc:
-        raise ConfigError(f"could not parse {path}: {exc}") from exc
+        mark = getattr(exc, "problem_mark", None)
+        if mark is not None:
+            raise ConfigError(f"could not parse {path} at line {mark.line + 1}") from None
+        raise ConfigError(f"could not parse {path}") from None
     if loaded is None:
         return config
     if not isinstance(loaded, dict):
@@ -804,6 +812,33 @@ def _apply_args(config: Config, args: Any) -> Config:
 
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+
+
+def require_ca_bundle(path: str) -> None:
+    """Reject a CA path that is missing or not a PEM bundle.
+
+    The message names the path and the failure. It does not include file bytes.
+    """
+
+    errors = _ca_errors(path)
+    if errors:
+        raise ConfigError(errors[0])
+
+
+def _ca_errors(path: str) -> list[str]:
+    bundle = Path(path)
+    if not bundle.is_file():
+        return [f"OTLP CA file not found: {path}"]
+    try:
+        if bundle.stat().st_size > 1024 * 1024:
+            return [f"OTLP CA bundle is larger than 1 MiB: {path}"]
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile=path)
+    except PermissionError:
+        return [f"OTLP CA bundle could not be read: {path}"]
+    except (OSError, ssl.SSLError):
+        return [f"OTLP CA bundle is not a PEM certificate: {path}"]
+    return []
 
 
 def resolve_headers(

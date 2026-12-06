@@ -9,6 +9,7 @@ scrape snapshot, so Prometheus and OTLP publish the same numbers.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
 from collections.abc import Iterable
@@ -27,7 +28,7 @@ from opentelemetry.sdk.resources import Resource
 from zvm_otel_exporter import __version__
 from zvm_otel_exporter.batch import ExporterStats, QueuedMetricExporter
 from zvm_otel_exporter.catalog import CATALOG
-from zvm_otel_exporter.config import OtlpConfig, resolve_headers
+from zvm_otel_exporter.config import OtlpConfig, require_ca_bundle, resolve_headers
 from zvm_otel_exporter.models import samples_for_export
 
 log = logging.getLogger(__name__)
@@ -67,11 +68,17 @@ class OtelRuntime:
     def shutdown(self) -> None:
         self.provider.shutdown()
 
-    def apply(self, config: OtlpConfig) -> None:
-        """Swap headers, timeout, and CA after the in-flight export returns."""
+    def prepare(self, config: OtlpConfig):
+        return build_metric_exporter(config)
 
-        self.live.apply(config)
+    def install(self, inner, config: OtlpConfig) -> None:
+        """Swap a prepared exporter after the in-flight export returns."""
+
+        self.live.install(inner, config)
         self.exporter.set_timeout_millis(max(1, int(config.timeout * 1000)))
+
+    def apply(self, config: OtlpConfig) -> None:
+        self.install(self.prepare(config), config)
 
 
 def logs_endpoint(endpoint: str, protocol: str) -> str:
@@ -93,8 +100,14 @@ class LogRuntime:
     def shutdown(self) -> None:
         self.provider.shutdown()
 
+    def prepare(self, config: OtlpConfig):
+        return build_log_exporter(config)
+
+    def install(self, inner, config: OtlpConfig) -> None:
+        self.live.install(inner, config)
+
     def apply(self, config: OtlpConfig) -> None:
-        self.live.apply(config)
+        self.install(self.prepare(config), config)
 
 
 def start_logs(
@@ -198,6 +211,7 @@ class LiveOtlpExporter(MetricExporter):
     def export(self, metrics_data, timeout_millis: float = 10_000, **kwargs):  # noqa: ANN001
         del timeout_millis, kwargs
         with self._lock:
+            _refresh_headers(self._inner, self._config)
             timeout = max(1, int(self._config.timeout * 1000))
             return self._inner.export(metrics_data, timeout_millis=timeout)
 
@@ -207,14 +221,14 @@ class LiveOtlpExporter(MetricExporter):
         return result is not False
 
     def shutdown(self, timeout_millis: float = 30_000, **kwargs) -> None:
+        del kwargs
         with self._lock:
-            self._inner.shutdown(timeout_millis=timeout_millis, **kwargs)
+            _call_shutdown(self._inner, timeout_millis)
 
-    def apply(self, config: OtlpConfig) -> None:
-        rebuilt = build_metric_exporter(config)
+    def install(self, inner, config: OtlpConfig) -> None:
         with self._lock:
             previous = self._inner
-            self._inner = rebuilt
+            self._inner = inner
             self._config = replace(config, headers=dict(config.headers))
         _shutdown_quiet(previous)
 
@@ -227,25 +241,25 @@ class LiveLogExporter:
         self._config = replace(config, headers=dict(config.headers))
         self._inner = build_log_exporter(config)
 
-    def export(self, batch, timeout_millis: float = 10_000):  # noqa: ANN001
+    def export(self, batch):  # noqa: ANN001
         with self._lock:
-            timeout = max(1, int(self._config.timeout * 1000))
-            return self._inner.export(batch, timeout_millis=timeout)
+            _refresh_headers(self._inner, self._config)
+            return self._inner.export(batch)
 
     def shutdown(self, timeout_millis: float = 30_000, **kwargs) -> None:
+        del kwargs
         with self._lock:
-            self._inner.shutdown(timeout_millis=timeout_millis, **kwargs)
+            _call_shutdown(self._inner, timeout_millis)
 
     def force_flush(self, timeout_millis: float = 10_000) -> bool:
         with self._lock:
             result = self._inner.force_flush(timeout_millis=timeout_millis)
         return result is not False
 
-    def apply(self, config: OtlpConfig) -> None:
-        rebuilt = build_log_exporter(config)
+    def install(self, inner, config: OtlpConfig) -> None:
         with self._lock:
             previous = self._inner
-            self._inner = rebuilt
+            self._inner = inner
             self._config = replace(config, headers=dict(config.headers))
         _shutdown_quiet(previous)
 
@@ -253,7 +267,9 @@ class LiveLogExporter:
 def build_metric_exporter(config: OtlpConfig):
     """OTLP metric client with resolved headers, timeout, and CA bundle."""
 
-    headers = resolve_headers(config.headers)
+    if config.ca_file:
+        require_ca_bundle(config.ca_file)
+    headers = _transport_headers(resolve_headers(config.headers), config.protocol)
     endpoint = metrics_endpoint(config.endpoint, config.protocol)
     if config.protocol == "grpc":
         insecure, credentials = _grpc_security(config, endpoint)
@@ -277,7 +293,9 @@ def build_metric_exporter(config: OtlpConfig):
 
 
 def build_log_exporter(config: OtlpConfig):
-    headers = resolve_headers(config.headers)
+    if config.ca_file:
+        require_ca_bundle(config.ca_file)
+    headers = _transport_headers(resolve_headers(config.headers), config.protocol)
     endpoint = logs_endpoint(config.endpoint, config.protocol)
     if config.protocol == "grpc":
         from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
@@ -312,17 +330,69 @@ def _grpc_security(config: OtlpConfig, endpoint: str):
 def _grpc_credentials(ca_file: str):
     import grpc
 
-    data = Path(ca_file).read_bytes()
-    if len(data) > 1024 * 1024:
-        from zvm_otel_exporter.config import ConfigError
+    from zvm_otel_exporter.config import ConfigError
 
-        raise ConfigError("OTLP CA bundle is larger than 1 MiB")
+    try:
+        data = Path(ca_file).read_bytes()
+    except OSError:
+        raise ConfigError(f"OTLP CA bundle could not be read: {ca_file}") from None
+    if len(data) > 1024 * 1024:
+        raise ConfigError(f"OTLP CA bundle is larger than 1 MiB: {ca_file}")
     return grpc.ssl_channel_credentials(root_certificates=data)
 
 
-def _shutdown_quiet(exporter: object) -> None:
+def _transport_headers(headers: dict[str, str], protocol: str) -> dict[str, str]:
+    if protocol == "grpc":
+        return {name.lower(): value for name, value in headers.items()}
+    return dict(headers)
+
+
+def _refresh_headers(exporter: object, config: OtlpConfig) -> None:
+    """Point the live client at the current environment values.
+
+    The caller holds the export lock, so a request that has started keeps the
+    headers it already copied. The next request sees this update.
+    """
+
+    headers = _transport_headers(resolve_headers(config.headers), config.protocol)
+    client = getattr(exporter, "_client", None)
+    client_headers = getattr(client, "_headers", None)
+    if isinstance(client_headers, dict):
+        preserved = {
+            key: value
+            for key, value in client_headers.items()
+            if key.lower() in {"content-type", "user-agent", "content-encoding"}
+        }
+        preserved.update(headers)
+        client._headers = preserved  # type: ignore[union-attr]
+        return
+    current = getattr(exporter, "_headers", None)
+    if isinstance(current, tuple):
+        exporter._headers = tuple(headers.items())  # type: ignore[attr-defined]
+    elif isinstance(current, dict):
+        exporter._headers = dict(headers)  # type: ignore[attr-defined]
+
+
+def _call_shutdown(exporter: object, timeout_millis: float) -> None:
+    shutdown = getattr(exporter, "shutdown", None)
+    if shutdown is None:
+        return
     try:
-        exporter.shutdown(timeout_millis=1000)  # type: ignore[attr-defined]
+        parameters = inspect.signature(shutdown).parameters
+    except (TypeError, ValueError):
+        shutdown()
+        return
+    if "timeout_millis" in parameters:
+        shutdown(timeout_millis=timeout_millis)
+    else:
+        shutdown()
+
+
+def _shutdown_quiet(exporter: object | None) -> None:
+    if exporter is None:
+        return
+    try:
+        _call_shutdown(exporter, 1000)
     except Exception as exc:
         log.warning("OTLP exporter shutdown failed (%s)", type(exc).__name__)
 
