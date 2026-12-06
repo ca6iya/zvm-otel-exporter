@@ -1,0 +1,473 @@
+// Copyright 2026 z/VM OTel Exporter contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! In-process OTLP receivers for replay, header case, token files, and reload.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use zvm_agent::grpc;
+use zvm_agent::monitor;
+use zvm_agent::otlp::{self, ExportTarget, Header, Protocol};
+
+#[test]
+fn grpc_rotates_a_bearer_file_and_lowercases_the_header() {
+    let dir = std::env::temp_dir().join(format!("zvm-grpc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let token = dir.join("token");
+    std::fs::write(&token, "alpha-token\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || grpc::collect(listener, None, 2, Duration::from_secs(8)));
+    let header = format!("bearer-file:{}", token.display());
+    let body = sample_json();
+    for value in ["alpha-token", "beta-token"] {
+        if value == "beta-token" {
+            std::fs::write(&token, "beta-token\n").unwrap();
+        }
+        otlp::post_export(
+            &ExportTarget {
+                endpoint: format!("http://127.0.0.1:{port}"),
+                timeout: Duration::from_secs(4),
+                headers: vec![Header::parse("Authorization", &header).unwrap()],
+                ca_file: None,
+                protocol: Protocol::Grpc,
+            },
+            &body,
+        )
+        .unwrap();
+    }
+    let captured = handle.join().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(
+        captured[0].header("authorization"),
+        Some("Bearer alpha-token")
+    );
+    assert_eq!(
+        captured[1].header("authorization"),
+        Some("Bearer beta-token")
+    );
+    assert!(captured[0]
+        .headers
+        .iter()
+        .any(|(name, _)| name == "authorization"));
+    assert!(!captured[0]
+        .headers
+        .iter()
+        .any(|(name, _)| name == "Authorization"));
+    let payload = String::from_utf8_lossy(&captured[0].body);
+    assert!(payload.contains("zvm.monitor.system.cpu.count"));
+    assert!(payload.contains("explicitBounds"));
+    assert!(payload.contains("LINUX1"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn grpc_tls_uses_the_test_ca() {
+    let dir = std::env::temp_dir().join(format!("zvm-grpc-tls-{}-{}", std::process::id(), salt()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cert = dir.join("cert.pem");
+    let key = dir.join("key.pem");
+    let pfx = dir.join("identity.p12");
+    assert!(Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            key.to_str().unwrap(),
+            "-out",
+            cert.to_str().unwrap(),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("openssl")
+        .args([
+            "pkcs12",
+            "-export",
+            "-out",
+            pfx.to_str().unwrap(),
+            "-inkey",
+            key.to_str().unwrap(),
+            "-in",
+            cert.to_str().unwrap(),
+            "-passout",
+            "pass:changeit",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let identity =
+        native_tls::Identity::from_pkcs12(&std::fs::read(&pfx).unwrap(), "changeit").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle =
+        thread::spawn(move || grpc::collect(listener, Some(identity), 1, Duration::from_secs(8)));
+    let token = dir.join("token");
+    std::fs::write(&token, "unit-test-token\n").unwrap();
+    otlp::post_export(
+        &ExportTarget {
+            endpoint: format!("https://localhost:{port}"),
+            timeout: Duration::from_secs(5),
+            headers: vec![Header::parse(
+                "Authorization",
+                &format!("bearer-file:{}", token.display()),
+            )
+            .unwrap()],
+            ca_file: Some(cert.to_string_lossy().into_owned()),
+            protocol: Protocol::Grpc,
+        },
+        &sample_json(),
+    )
+    .unwrap();
+    let captured = handle.join().unwrap();
+    assert_eq!(
+        captured[0].header("authorization"),
+        Some("Bearer unit-test-token")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replay_over_grpc_keeps_metrics_after_a_corrupt_frame() {
+    let dir = std::env::temp_dir().join(format!("zvm-replay-grpc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut raw = monitor::synthetic_capture(1);
+    let guest = monitor::encode_frame("LINUX1", 2_000_000).unwrap();
+    let at = raw.len() - guest.len();
+    raw.splice(at..at, b"\xff\xfe junk".iter().copied());
+    let capture = dir.join("capture.bin");
+    std::fs::write(&capture, raw).unwrap();
+    let token = dir.join("token");
+    std::fs::write(&token, "unit-test-token\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || grpc::collect(listener, None, 1, Duration::from_secs(8)));
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let status = Command::new(env!("CARGO_BIN_EXE_zvm-agent"))
+        .arg("--replay")
+        .arg(&capture)
+        .arg("--once")
+        .arg("--otlp-protocol")
+        .arg("grpc")
+        .arg("--otlp-endpoint")
+        .arg(format!("http://127.0.0.1:{port}"))
+        .arg("--otlp-header")
+        .arg(format!("Authorization=bearer-file:{}", token.display()))
+        .arg("--otlp-timeout")
+        .arg("5")
+        .arg("--proc-root")
+        .arg(manifest.join("fixtures/proc"))
+        .arg("--sysinfo")
+        .arg(dir.join("no-sysinfo"))
+        .arg("--hypfs")
+        .arg(dir.join("no-hypfs"))
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&status.stdout),
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let captured = handle.join().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        captured[0].header("authorization"),
+        Some("Bearer unit-test-token")
+    );
+    let payload = String::from_utf8_lossy(&captured[0].body);
+    for name in [
+        "zvm.monitor.system.cpu.count",
+        "zvm.monitor.processor.utilization",
+        "zvm.monitor.paging.allocated",
+        "zvm.monitor.scheduler.queue.depth",
+        "zvm.monitor.user.queue.depth",
+        "zvm.monitor.dasd.io",
+        "zvm.monitor.guest.cpu.time",
+        "zvm.monitor.dispatch.latency",
+        "zvm.agent.scrape.duration",
+        "explicitBounds",
+        "LINUX1",
+        "0190",
+        "skipped",
+    ] {
+        assert!(payload.contains(name), "{name} missing from grpc replay");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_reload_preserves_the_exporter() {
+    let dir = std::env::temp_dir().join(format!("zvm-reload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let token = dir.join("token");
+    std::fs::write(&token, "alpha-token\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let auths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let recorded = Arc::clone(&auths);
+    let flag = Arc::clone(&stop);
+    let server = thread::spawn(move || collect_http(listener, recorded, flag));
+    let config = dir.join("agent.conf");
+    std::fs::write(
+        &config,
+        format!(
+            "endpoint = http://127.0.0.1:{port}/v1/metrics\nflush_interval_ms = 300\ntimeout_ms = 2000\nheader.Authorization = bearer-file:{}\n",
+            token.display()
+        ),
+    )
+    .unwrap();
+    let capture = dir.join("capture.bin");
+    std::fs::write(&capture, monitor::synthetic_capture(1)).unwrap();
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let child = Command::new(env!("CARGO_BIN_EXE_zvm-agent"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--replay")
+        .arg(&capture)
+        .arg("--interval")
+        .arg("1")
+        .arg("--proc-root")
+        .arg(manifest.join("fixtures/proc"))
+        .arg("--sysinfo")
+        .arg(dir.join("no-sysinfo"))
+        .arg("--hypfs")
+        .arg(dir.join("no-hypfs"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&auths, "Bearer alpha-token");
+    std::fs::write(
+        &config,
+        format!(
+            "endpoint = http://127.0.0.1:9/v1/metrics\nca_file = {}\nheader.Authorization = bearer-file:{}\n",
+            dir.join("missing-ca.pem").display(),
+            dir.join("missing-token").display()
+        ),
+    )
+    .unwrap();
+    let _ = Command::new("kill")
+        .args(["-HUP", &child.id().to_string()])
+        .status();
+    thread::sleep(Duration::from_millis(400));
+    std::fs::write(&token, "beta-token\n").unwrap();
+    wait_for(&auths, "Bearer beta-token");
+    let _ = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    let output = child.wait_with_output().unwrap();
+    stop.store(true, Ordering::SeqCst);
+    let _ = TcpListener::bind("127.0.0.1:0");
+    let _ = server.join();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("config reload failed"),
+        "stderr was {stderr}"
+    );
+    let seen = auths.lock().unwrap().clone();
+    assert!(seen.iter().any(|item| item == "Bearer alpha-token"));
+    assert!(seen.iter().any(|item| item == "Bearer beta-token"));
+    assert!(!seen.iter().any(|item| item.contains("missing-token")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validate_config_and_dump_schema() {
+    let dir = std::env::temp_dir().join(format!("zvm-validate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dumped = Command::new(env!("CARGO_BIN_EXE_zvm-agent"))
+        .arg("--dump-schema")
+        .output()
+        .unwrap();
+    assert!(dumped.status.success());
+    let text = String::from_utf8_lossy(&dumped.stdout);
+    assert!(text.contains("\"name\":\"zvm.monitor.dasd.io\""));
+    assert!(text.contains("\"origin\":\"monitor-fixture\""));
+    assert!(!text.contains("bearer"));
+
+    let token = dir.join("token");
+    std::fs::write(&token, "unit-test-token\n").unwrap();
+    let cert = dir.join("ca.pem");
+    let key = dir.join("ca.key");
+    assert!(Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            key.to_str().unwrap(),
+            "-out",
+            cert.to_str().unwrap(),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=test-ca",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let config = dir.join("agent.conf");
+    std::fs::write(
+        &config,
+        format!(
+            "ca_file = {}\nheader.Authorization = bearer-file:{}\n",
+            cert.display(),
+            token.display()
+        ),
+    )
+    .unwrap();
+    let ok = Command::new(env!("CARGO_BIN_EXE_zvm-agent"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--validate-config")
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "stderr {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ok.stderr).contains("configuration ok"));
+    assert!(!String::from_utf8_lossy(&ok.stderr).contains("unit-test-token"));
+
+    std::fs::write(
+        &config,
+        format!(
+            "header.Authorization = bearer-file:{}\n",
+            dir.join("missing-token").display()
+        ),
+    )
+    .unwrap();
+    let bad = Command::new(env!("CARGO_BIN_EXE_zvm-agent"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--validate-config")
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let err = String::from_utf8_lossy(&bad.stderr);
+    assert!(err.contains("bearer token file"));
+    assert!(!err.contains("unit-test-token"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn sample_json() -> String {
+    "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[\
+{\"name\":\"zvm.monitor.system.cpu.count\",\"gauge\":{\"dataPoints\":[{\"asDouble\":2.0}]}},
+{\"name\":\"zvm.monitor.dispatch.latency\",\"histogram\":{\"dataPoints\":[{\"explicitBounds\":[0.005],\"attributes\":[{\"value\":{\"stringValue\":\"LINUX1\"}}]}]}}]}]}]}"
+        .to_string()
+}
+
+fn wait_for(auths: &Mutex<Vec<String>>, want: &str) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        if auths.lock().unwrap().iter().any(|item| item == want) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("did not observe {want}: {:?}", auths.lock().unwrap());
+}
+
+fn collect_http(listener: TcpListener, auths: Arc<Mutex<Vec<String>>>, stop: Arc<AtomicBool>) {
+    let _ = listener.set_nonblocking(true);
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+        match listener.accept() {
+            Ok((mut socket, _)) => {
+                let _ = socket.set_nonblocking(false);
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+                let text = read_http(&mut socket);
+                if let Some(line) = text
+                    .lines()
+                    .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+                {
+                    let value = line.trim_start_matches("Authorization:").trim().to_string();
+                    auths.lock().unwrap().push(value);
+                }
+                let _ = socket.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn read_http(socket: &mut std::net::TcpStream) -> String {
+    let mut got = Vec::new();
+    let mut buf = [0_u8; 8192];
+    let mut header_end = None;
+    let mut content_length = 0_usize;
+    loop {
+        match socket.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                got.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(offset) = got.windows(4).position(|window| window == b"\r\n\r\n") {
+                        header_end = Some(offset + 4);
+                        content_length = content_length_of(&got[..offset]);
+                    }
+                }
+                if let Some(end) = header_end {
+                    if got.len() >= end + content_length {
+                        break;
+                    }
+                }
+            }
+        }
+        if got.len() > 2_000_000 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&got).into_owned()
+}
+
+fn content_length_of(headers: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(headers);
+    for line in text.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            return value.trim().parse().unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn salt() -> u16 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.subsec_nanos() as u16)
+        .unwrap_or(1)
+}

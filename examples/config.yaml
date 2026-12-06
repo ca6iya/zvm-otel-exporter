@@ -33,6 +33,7 @@ vmcp:
 server:
   listen: 0.0.0.0
   port: 9110
+  # metrics_format: openmetrics
 
 scrape_interval: 60
 
@@ -50,10 +51,15 @@ otlp:
   queue_size: 8
   backoff_initial: 1
   backoff_max: 60
-  # Read the token from the environment. The value is not stored in this file.
+  # Read the token from the environment, or from a file that can be rotated.
+  # The value is not stored in this file.
   # headers:
   #   Authorization: bearer-env:ZVM_EXPORTER_OTLP_BEARER
+  #   Authorization: bearer-file:/etc/zvm-exporter/otlp.token
   headers: {}
+
+# Drop guest, device, and volume series beyond this many samples.
+max_series: 4096
 
 collectors:
   host: true

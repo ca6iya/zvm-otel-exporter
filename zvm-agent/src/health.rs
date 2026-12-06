@@ -56,6 +56,8 @@ impl Stats {
     }
 }
 
+const OPENMETRICS: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
+
 pub fn render_metrics(stats: &Stats) -> String {
     format!(
         "\
@@ -70,7 +72,8 @@ zvm_exporter_samples_exported_total {exported}\n\
 zvm_exporter_samples_dropped_total {dropped}\n\
 # HELP zvm_exporter_buffer_depth Queued OTLP batches waiting for the collector.\n\
 # TYPE zvm_exporter_buffer_depth gauge\n\
-zvm_exporter_buffer_depth {depth}\n",
+zvm_exporter_buffer_depth {depth}\n\
+# EOF\n",
         duration = stats.scrape_seconds(),
         exported = stats.exported(),
         dropped = stats.dropped(),
@@ -99,7 +102,7 @@ impl Drop for HealthServer {
     }
 }
 
-pub fn spawn(addr: &str, stats: Arc<Stats>) -> Result<HealthServer> {
+pub fn spawn(addr: &str, stats: Arc<Stats>, metrics: bool) -> Result<HealthServer> {
     if addr.contains('@') || addr.contains("://") {
         return Err(Error::new("health address must be host:port"));
     }
@@ -115,7 +118,7 @@ pub fn spawn(addr: &str, stats: Arc<Stats>) -> Result<HealthServer> {
     let flag = Arc::clone(&stop);
     let thread = thread::Builder::new()
         .name("health".to_string())
-        .spawn(move || serve_loop(listener, stats, flag))
+        .spawn(move || serve_loop(listener, stats, flag, metrics))
         .map_err(|_| Error::new("cannot start the health server"))?;
     Ok(HealthServer {
         stop,
@@ -124,10 +127,15 @@ pub fn spawn(addr: &str, stats: Arc<Stats>) -> Result<HealthServer> {
     })
 }
 
-fn serve_loop(listener: TcpListener, stats: Arc<Stats>, stop: Arc<std::sync::atomic::AtomicBool>) {
+fn serve_loop(
+    listener: TcpListener,
+    stats: Arc<Stats>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    metrics: bool,
+) {
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
-            Ok((stream, _)) => handle(stream, &stats),
+            Ok((stream, _)) => handle(stream, &stats, metrics),
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
             }
@@ -136,7 +144,7 @@ fn serve_loop(listener: TcpListener, stats: Arc<Stats>, stop: Arc<std::sync::ato
     }
 }
 
-fn handle(mut stream: TcpStream, stats: &Stats) {
+fn handle(mut stream: TcpStream, stats: &Stats, metrics: bool) {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
     let Some(text) = read_request_line(&mut stream) else {
         return;
@@ -150,12 +158,9 @@ fn handle(mut stream: TcpStream, stats: &Stats) {
         .unwrap_or("/");
     match path {
         "/healthz" => respond(&mut stream, "200 OK", "text/plain; charset=utf-8", "ok\n"),
-        "/metrics" => respond(
-            &mut stream,
-            "200 OK",
-            "text/plain; version=0.0.4; charset=utf-8",
-            &render_metrics(stats),
-        ),
+        "/metrics" if metrics => {
+            respond(&mut stream, "200 OK", OPENMETRICS, &render_metrics(stats))
+        }
         _ => respond(
             &mut stream,
             "404 Not Found",
@@ -226,16 +231,23 @@ mod tests {
         stats.add_exported(3);
         stats.add_dropped(1);
         stats.set_depth(2);
-        let server = spawn("127.0.0.1:0", Arc::clone(&stats)).unwrap();
+        let server = spawn("127.0.0.1:0", Arc::clone(&stats), true).unwrap();
         let health = http_get(server.addr, "/healthz");
         assert!(health.contains("200 OK"));
         assert!(health.ends_with("ok\n"));
         let metrics = http_get(server.addr, "/metrics");
+        assert!(metrics.contains("application/openmetrics-text"));
         assert!(metrics.contains("zvm_exporter_scrape_duration_seconds 0.250000"));
         assert!(metrics.contains("zvm_exporter_samples_exported_total 3\n"));
         assert!(metrics.contains("zvm_exporter_samples_dropped_total 1\n"));
         assert!(metrics.contains("zvm_exporter_buffer_depth 2\n"));
+        assert!(metrics.contains("# EOF\n"));
         let missing = http_get(server.addr, "/other");
         assert!(missing.contains("404"));
+        drop(server);
+        let hidden = spawn("127.0.0.1:0", Arc::clone(&stats), false).unwrap();
+        let closed = http_get(hidden.addr, "/metrics");
+        assert!(closed.contains("404"));
+        assert!(http_get(hidden.addr, "/healthz").contains("200 OK"));
     }
 }

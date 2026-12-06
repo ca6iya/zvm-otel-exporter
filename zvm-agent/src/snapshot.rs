@@ -63,7 +63,11 @@ pub struct Paths {
     pub system_name: String,
     pub guest_name: String,
     pub arch: String,
+    /// Maximum user, guest, processor, and DASD series kept from one capture.
+    pub max_series: usize,
 }
+
+pub const DEFAULT_MAX_SERIES: usize = 4096;
 
 impl Default for Paths {
     fn default() -> Self {
@@ -78,6 +82,7 @@ impl Default for Paths {
             system_name: String::new(),
             guest_name: String::new(),
             arch: std::env::consts::ARCH.to_string(),
+            max_series: DEFAULT_MAX_SERIES,
         }
     }
 }
@@ -259,6 +264,7 @@ pub fn collect(paths: &Paths) -> Result<Snapshot> {
         }
     }
 
+    let mut budget = SeriesBudget::new(paths.max_series);
     if let Some(path) = &paths.monitor_file {
         let text = String::from_utf8_lossy(&monitor_bytes(path)?).into_owned();
         let guests = monitor::parse_fixture(&text)?;
@@ -267,6 +273,7 @@ pub fn collect(paths: &Paths) -> Result<Snapshot> {
                 &mut points,
                 guests,
                 "Cumulative virtual CPU seconds from the monitor fixture.",
+                &mut budget,
             );
         }
     }
@@ -274,16 +281,27 @@ pub fn collect(paths: &Paths) -> Result<Snapshot> {
     let mut dispatch_seconds = Vec::new();
     if let Some(path) = &paths.monitor_frames {
         let parsed = monitor::parse_frames(&monitor_bytes(path)?);
-        let disabled =
-            push_frame_samples(&mut points, &mut dispatch_seconds, &parsed, paths.domains);
-        if parsed.skipped > 0 || parsed.truncated > 0 || parsed.unknown > 0 || disabled > 0 {
+        let disabled = push_frame_samples(
+            &mut points,
+            &mut dispatch_seconds,
+            &parsed,
+            paths.domains,
+            &mut budget,
+        );
+        if parsed.skipped > 0
+            || parsed.truncated > 0
+            || parsed.unknown > 0
+            || disabled > 0
+            || budget.dropped > 0
+        {
             eprintln!(
-                "zvm-agent: monitor frames in {}: skipped {} malformed, truncated {}, unknown {}, disabled {}",
+                "zvm-agent: monitor frames in {}: skipped {} malformed, truncated {}, unknown {}, disabled {}, cardinality {}",
                 path.display(),
                 parsed.skipped,
                 parsed.truncated,
                 parsed.unknown,
-                disabled
+                disabled,
+                budget.dropped
             );
         }
     }
@@ -309,11 +327,36 @@ pub fn unix_nanos() -> u64 {
         .unwrap_or(0)
 }
 
+struct SeriesBudget {
+    left: usize,
+    dropped: u64,
+}
+
+impl SeriesBudget {
+    fn new(max_series: usize) -> Self {
+        Self {
+            left: max_series,
+            dropped: 0,
+        }
+    }
+
+    fn allow(&mut self, count: usize) -> bool {
+        if self.left >= count {
+            self.left -= count;
+            true
+        } else {
+            self.dropped = self.dropped.saturating_add(count as u64);
+            false
+        }
+    }
+}
+
 fn push_frame_samples(
     points: &mut Vec<Point>,
     dispatch_seconds: &mut Vec<f64>,
     parsed: &monitor::FrameParse,
     domains: monitor::DomainSet,
+    budget: &mut SeriesBudget,
 ) -> u64 {
     let mut disabled = 0_u64;
     if domains.guest() {
@@ -321,6 +364,7 @@ fn push_frame_samples(
             points,
             parsed.guests.clone(),
             "Cumulative virtual CPU seconds recovered from a synthetic monitor frame.",
+            budget,
         );
     } else {
         disabled = disabled.saturating_add(parsed.guests.len() as u64);
@@ -350,6 +394,9 @@ fn push_frame_samples(
             last.insert(cpu.id, cpu);
         }
         for (id, cpu) in last {
+            if !budget.allow(1) {
+                continue;
+            }
             points.push(labeled(
                 MONITOR_PROCESSOR_UTILIZATION,
                 "Processor utilization from a synthetic processor frame.",
@@ -423,6 +470,9 @@ fn push_frame_samples(
             values.insert(user.id.clone(), user.depth);
         }
         for id in order {
+            if !budget.allow(1) {
+                continue;
+            }
             let depth = values.remove(&id).unwrap_or(0);
             points.push(labeled(
                 MONITOR_USER_QUEUE,
@@ -443,6 +493,9 @@ fn push_frame_samples(
             values.insert(sample.device, sample);
         }
         for (device, sample) in values {
+            if !budget.allow(2) {
+                continue;
+            }
             let id = format!("{device:04X}");
             points.push(labeled(
                 MONITOR_DASD_IO,
@@ -469,6 +522,7 @@ fn push_frame_samples(
         ("truncated", parsed.truncated),
         ("unknown", parsed.unknown),
         ("disabled", disabled),
+        ("cardinality", budget.dropped),
     ] {
         points.push(labeled(
             MONITOR_DECODE,
@@ -505,6 +559,7 @@ fn push_monitor_guests(
     points: &mut Vec<Point>,
     guests: Vec<monitor::MonitorGuest>,
     description: &'static str,
+    budget: &mut SeriesBudget,
 ) {
     let mut values = std::collections::BTreeMap::<String, f64>::new();
     let mut order = Vec::<String>::new();
@@ -515,6 +570,9 @@ fn push_monitor_guests(
         values.insert(guest.id, guest.cpu_time_seconds);
     }
     for id in order {
+        if !budget.allow(1) {
+            continue;
+        }
         let value = values.remove(&id).unwrap_or(0.0);
         points.push(monitor_point(
             monitor::MonitorGuest {
@@ -797,6 +855,7 @@ mod tests {
             system_name: String::new(),
             guest_name: String::new(),
             arch: "s390x".to_string(),
+            max_series: DEFAULT_MAX_SERIES,
         })
         .unwrap();
         let _ = fs::remove_dir_all(&root);
@@ -879,6 +938,7 @@ mod tests {
             system_name: String::new(),
             guest_name: String::new(),
             arch: "s390x".to_string(),
+            max_series: DEFAULT_MAX_SERIES,
         };
         let error = collect(&paths).unwrap_err();
         assert!(error.to_string().contains("regular file"));
@@ -924,6 +984,7 @@ mod tests {
             system_name: String::new(),
             guest_name: String::new(),
             arch: "s390x".to_string(),
+            max_series: DEFAULT_MAX_SERIES,
         })
         .unwrap();
         let _ = fs::remove_dir_all(&root);
@@ -1055,6 +1116,7 @@ mod tests {
             system_name: String::new(),
             guest_name: String::new(),
             arch: "s390x".to_string(),
+            max_series: DEFAULT_MAX_SERIES,
         })
         .unwrap();
         assert!(snapshot
@@ -1096,6 +1158,7 @@ mod tests {
             system_name: String::new(),
             guest_name: String::new(),
             arch: "s390x".to_string(),
+            max_series: DEFAULT_MAX_SERIES,
         })
         .unwrap();
         let _ = fs::remove_dir_all(&root);
@@ -1109,5 +1172,65 @@ mod tests {
             .points
             .iter()
             .all(|point| point.name != MONITOR_GUEST_CPU_TIME));
+    }
+
+    #[test]
+    fn user_and_dasd_series_stop_at_the_cap() {
+        let root = std::env::temp_dir().join(format!("zvm-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut raw = monitor::synthetic_capture(1);
+        for index in 0..12_u16 {
+            let id = format!("U{index:03}");
+            raw.extend(monitor::encode_user(&id, u32::from(index)).unwrap());
+            raw.extend(monitor::encode_dasd(0x0200 + index, 3, 4));
+        }
+        fs::write(root.join("frames.bin"), raw).unwrap();
+        let proc_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/proc");
+        let snapshot = collect(&Paths {
+            sysinfo: root.join("missing"),
+            proc_root,
+            hypfs: root.join("missing-hypfs"),
+            monitor_file: None,
+            monitor_frames: Some(root.join("frames.bin")),
+            domains: monitor::DomainSet::all(),
+            host_name: String::new(),
+            system_name: String::new(),
+            guest_name: String::new(),
+            arch: "s390x".to_string(),
+            max_series: 4,
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&root);
+        let variable = snapshot
+            .points
+            .iter()
+            .filter(|point| {
+                matches!(
+                    point.name,
+                    MONITOR_GUEST_CPU_TIME
+                        | MONITOR_USER_QUEUE
+                        | MONITOR_DASD_IO
+                        | MONITOR_DASD_THROUGHPUT
+                        | MONITOR_PROCESSOR_UTILIZATION
+                )
+            })
+            .count();
+        assert!(variable <= 4, "kept {variable} variable series");
+        assert!(snapshot
+            .points
+            .iter()
+            .any(|point| point.name == MONITOR_SYSTEM_CPU_COUNT));
+        let dropped = snapshot
+            .points
+            .iter()
+            .find(|point| {
+                point.name == MONITOR_DECODE
+                    && point.attributes.iter().any(|(key, value)| {
+                        key == "zvm.monitor.decode.state" && value == "cardinality"
+                    })
+            })
+            .unwrap();
+        assert!(dropped.value >= 1.0);
     }
 }
