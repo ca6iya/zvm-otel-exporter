@@ -13,6 +13,7 @@ from zvm_otel_exporter.catalog import CATALOG, prometheus_label, prometheus_name
 from zvm_otel_exporter.models import Sample, Snapshot, samples_for_export
 
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
+OPENMETRICS_CONTENT_TYPE = "application/openmetrics-text; version=1.0.0; charset=utf-8"
 
 
 class SnapshotCollector:
@@ -40,6 +41,15 @@ class SnapshotCollector:
                 values = [str(sample.attributes.get(label, "")) for label in defn.labels]
                 family.add_metric(values, sample.value)
             yield family
+
+
+def render_openmetrics(snapshot: Snapshot, stats: ExporterStats | None = None) -> bytes:
+    """Prometheus text plus the OpenMetrics end marker."""
+
+    body = render_prometheus(snapshot, stats)
+    if not body.endswith(b"\n"):
+        body += b"\n"
+    return body + b"# EOF\n"
 
 
 def render_prometheus(snapshot: Snapshot, stats: ExporterStats | None = None) -> bytes:

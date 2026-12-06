@@ -191,7 +191,7 @@ pub fn contract() -> &'static [Series] {
             name: MONITOR_DECODE,
             origin: Origin::MonitorFixture,
             unit: "{record}",
-            note: "Frames the synthetic decoder skipped, truncated, did not recognize, or left disabled.",
+            note: "Frames the synthetic decoder skipped, truncated, did not recognize, left disabled, or dropped for the series cap.",
         },
         Series {
             name: AGENT_SCRAPE_DURATION,
@@ -218,6 +218,44 @@ pub fn contract() -> &'static [Series] {
             note: "INDICATE LOAD AVGPROC, a ratio, not a counter of seconds.",
         },
     ]
+}
+
+pub fn schema_json() -> String {
+    let mut out = String::from("{\"metrics\":[");
+    for (index, series) in contract().iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let origin = match series.origin {
+            Origin::GuestFile => "guest-file",
+            Origin::MonitorFixture => "monitor-fixture",
+            Origin::FeilongExporter => "feilong-exporter",
+        };
+        out.push_str(&format!(
+            "{{\"name\":{},\"origin\":\"{origin}\",\"unit\":{},\"description\":{}}}",
+            json_string(series.name),
+            json_string(series.unit),
+            json_string(series.note),
+        ));
+    }
+    out.push_str("]}");
+    out
+}
+
+fn json_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
 }
 
 pub fn emits(name: &str) -> bool {

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import signal
 import sys
@@ -13,6 +14,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from zvm_otel_exporter import __version__
 from zvm_otel_exporter.app import ExporterApp
+from zvm_otel_exporter.catalog import schema_document
 from zvm_otel_exporter.config import ConfigError, load_config
 from zvm_otel_exporter.logging_setup import setup_logging
 
@@ -54,6 +56,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--listen", help="Prometheus listen address (default 0.0.0.0)")
     parser.add_argument("--port", type=int, help="Prometheus listen port (default 9110)")
+    parser.add_argument(
+        "--metrics-format",
+        choices=("prometheus", "openmetrics"),
+        help="Exposition format for /metrics (default prometheus; Accept can select OpenMetrics)",
+    )
     parser.add_argument("--scrape-interval", type=float, help="Seconds between Feilong scrapes")
     parser.add_argument(
         "--prometheus",
@@ -75,7 +82,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="otlp_header",
         help=(
             "OTLP header as Name=value. Use Name=bearer-env:VARIABLE or "
-            "Name=env:VARIABLE to read the value from the environment. "
+            "Name=env:VARIABLE to read the value from the environment, or "
+            "Name=bearer-file:PATH to read a token file on every export. "
             "Values are not logged."
         ),
     )
@@ -91,6 +99,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--otlp-timeout", type=float, help="OTLP export timeout in seconds")
     parser.add_argument("--log-level", help="DEBUG, INFO, WARNING, ERROR, or CRITICAL")
+    parser.add_argument(
+        "--max-series",
+        type=int,
+        dest="max_series",
+        help="Maximum samples kept from one scrape. Guest, device, and volume series are dropped first.",
+    )
+    parser.add_argument(
+        "--validate-config",
+        action="store_true",
+        help="Check config syntax, CA bundles, and bearer token files, then exit",
+    )
+    parser.add_argument(
+        "--dump-schema",
+        action="store_true",
+        help="Write the JSON metric catalog to stdout and exit",
+    )
     parser.add_argument(
         "--feilong",
         action=argparse.BooleanOptionalAction,
@@ -142,11 +166,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.dump_schema and args.validate_config:
+        print("pass either --dump-schema or --validate-config", file=sys.stderr)
+        return 2
+    if args.dump_schema:
+        json.dump(schema_document(), sys.stdout)
+        sys.stdout.write("\n")
+        return 0
     try:
         config = load_config(args)
     except ConfigError as exc:
         print(f"configuration error: {exc}", file=sys.stderr)
         return 2
+    if args.validate_config:
+        print("configuration ok", file=sys.stderr)
+        return 0
     setup_logging(config.log_level, config.secrets())
     otlp_state = "off"
     if config.otlp.enabled:
