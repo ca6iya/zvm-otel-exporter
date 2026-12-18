@@ -131,12 +131,75 @@ def test_cache_and_backoff_limit_cp_commands() -> None:
     failed = _source(failing, clock)
     assert failed.collect("OPNSTK2").ok is False
     assert len(failing.calls) == 3
+    # PAGE backs off to 120 seconds; SPOOL and LOAD keep their interval.
     clock.now += 60
     failed.collect("OPNSTK2")
-    assert len(failing.calls) == 3
+    assert [call[-1] for call in failing.calls[3:]] == ["SPOOL", "LOAD"]
     clock.now += 60
     failed.collect("OPNSTK2")
-    assert len(failing.calls) == 6
+    assert [call[-1] for call in failing.calls[5:]] == ["PAGE", "SPOOL", "LOAD"]
+
+
+def _calls_of(runner: FakeRunner, key: str) -> int:
+    return sum(1 for call in runner.calls if call[-1] == key)
+
+
+def test_failing_command_does_not_delay_the_others() -> None:
+    # A guest without class D: both QUERY ALLOC commands fail, INDICATE LOAD works.
+    clock = Clock()
+    runner = FakeRunner(_outputs(), fail={"PAGE", "SPOOL"})
+    source = _source(runner, clock)
+    first = source.collect("OPNSTK2")
+    assert first.ok is False
+    assert sample_values(first, "zvm.system.cpu.utilization") == [0.61]
+    assert sample_values(first, "zvm.paging.used") == []
+    assert sample_values(first, "zvm.spool.used") == []
+    assert sample_values(first, "zvm.vmcp.up") == [0.0]
+    assert sample_values(first, "zvm.vmcp.consecutive_failures") == [1.0]
+    # Over 15 minutes LOAD runs every minute; the failing commands back off
+    # 120, 240, 480 seconds, then stay at the 900-second cap.
+    for _ in range(15):
+        clock.now += 60
+        reading = source.collect("OPNSTK2")
+        assert sample_values(reading, "zvm.system.cpu.utilization") == [0.61]
+    assert _calls_of(runner, "LOAD") == 16
+    assert _calls_of(runner, "PAGE") == _calls_of(runner, "SPOOL") == 4
+    assert sample_values(reading, "zvm.vmcp.consecutive_failures") == [4.0]
+    clock.now += 900
+    source.collect("OPNSTK2")
+    assert _calls_of(runner, "PAGE") == 5
+
+
+def test_command_recovers_and_its_series_return() -> None:
+    clock = Clock()
+    runner = FakeRunner(_outputs(), fail={"SPOOL"})
+    source = _source(runner, clock)
+    assert sample_values(source.collect("OPNSTK2"), "zvm.spool.used") == []
+    runner.fail = set()
+    clock.now += 60
+    # SPOOL is still backing off (120 seconds); its series stay absent.
+    reading = source.collect("OPNSTK2")
+    assert sample_values(reading, "zvm.spool.used") == []
+    assert reading.ok is False
+    clock.now += 60
+    reading = source.collect("OPNSTK2")
+    assert reading.ok is True
+    assert sample_values(reading, "zvm.spool.used") != []
+    assert sample_values(reading, "zvm.vmcp.up") == [1.0]
+    assert sample_values(reading, "zvm.vmcp.consecutive_failures") == [0.0]
+
+
+def test_cache_age_is_the_oldest_command_result() -> None:
+    clock = Clock()
+    runner = FakeRunner(_outputs(), fail={"PAGE"})
+    source = _source(runner, clock)
+    source.collect("OPNSTK2")
+    assert source.cached_at == clock.now
+    clock.now += 60
+    reading = source.collect("OPNSTK2")
+    # SPOOL and LOAD ran now; PAGE last ran 60 seconds ago.
+    assert source.cached_at == clock.now - 60
+    assert sample_values(reading, "zvm.vmcp.cache_age") == [60.0]
 
 
 def test_concurrent_collect_does_not_double_commands() -> None:

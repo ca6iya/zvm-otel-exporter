@@ -491,26 +491,27 @@ CATALOG: dict[str, MetricDef] = {
         ),
         _g(
             "zvm.vmcp.up",
-            "1 when the last vmcp pass ran all three CP commands successfully.",
+            "1 when the last run of each of the three vmcp CP commands succeeded and parsed.",
             "1",
             _HOST,
         ),
         _g(
             "zvm.vmcp.cache_age",
-            "Seconds since the last vmcp command pass, read from a monotonic timestamp "
+            "Age in seconds of the oldest vmcp command result, read from a monotonic timestamp "
             "when Prometheus or OTLP exports the snapshot. Scrapes within the interval do not run CP.",
             "s",
             _HOST,
         ),
         _g(
             "zvm.vmcp.command_duration",
-            "Seconds spent in the last vmcp command pass, including timeouts.",
+            "Seconds spent in the last run of the due vmcp commands, including timeouts.",
             "s",
             _HOST,
         ),
         _g(
             "zvm.vmcp.consecutive_failures",
-            "Consecutive vmcp passes that had a command or parse failure. Resets after a clean pass.",
+            "Longest current failure streak among the three vmcp commands. "
+            "A command's streak resets when it succeeds.",
             "1",
             _HOST,
         ),

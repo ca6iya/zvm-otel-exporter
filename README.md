@@ -347,10 +347,10 @@ These series are the parity path for the 2017 paging, spool, and system CPU metr
 | `zvm.spool.utilization` | gauge | allocated and used | Used divided by allocated, from 0 to 1. |
 | `zvm.system.cpu.utilization` | gauge | `INDICATE LOAD` `AVGPROC` | System CPU utilization from 0 to 1. Parity with `zvm_system_cpu_in_use`. |
 | `zvm.system.cpu.count` | gauge | the count after `AVGPROC` | Processors `INDICATE LOAD` reports. This is not Feilong's `zvm.host.cpu.count`. |
-| `zvm.vmcp.up` | gauge | local | 1 when the last pass ran all three commands and every response parsed. |
-| `zvm.vmcp.cache_age` | gauge | local | Seconds since that pass. Prometheus and OTLP compute it at read time from a monotonic timestamp, so it climbs between refreshes and resets when the next pass runs. A scrape does not run CP. |
-| `zvm.vmcp.command_duration` | gauge | local | Seconds spent in the last pass. |
-| `zvm.vmcp.consecutive_failures` | gauge | local | Failure streak. The next attempt waits longer as this grows. |
+| `zvm.vmcp.up` | gauge | local | 1 when the last run of each of the three commands succeeded and its response parsed. |
+| `zvm.vmcp.cache_age` | gauge | local | Age in seconds of the oldest command result. Prometheus and OTLP compute it at read time from a monotonic timestamp, so it climbs between refreshes and resets when the next pass runs. A scrape does not run CP. |
+| `zvm.vmcp.command_duration` | gauge | local | Seconds spent in the last run of the commands that were due. |
+| `zvm.vmcp.consecutive_failures` | gauge | local | Longest current failure streak among the three commands. That command's next attempt waits longer as this grows. |
 
 There is one series per metric. Volume rows and per-processor `PROC` lines are not labels.
 
@@ -368,15 +368,15 @@ Power state and minidisks are the heavy calls: one HTTP request per guest. Minid
 
 ### vmcp
 
-The collector is off by default. Turn it on only on a Linux on Z guest that is allowed to issue the commands below. When it is on, one pass runs exactly these three commands, sequentially, and then caches the result:
+The collector is off by default. Turn it on only on a Linux on Z guest that is allowed to issue the commands below. When it is on, it runs exactly these three commands, sequentially, and caches each result:
 
 1. `QUERY ALLOC PAGE`
 2. `QUERY ALLOC SPOOL`
 3. `INDICATE LOAD`
 
-The pass runs at most once per `vmcp.interval` (default 60 seconds). Values below 30 seconds are rejected. Each command has its own hard subprocess timeout (default 5 seconds, maximum 10). Each stream is read only up to 64 KiB. A command that writes more than that is killed, reaped, and counted as a failed pass, so a huge reply cannot be buffered in memory. An HCP message with severity E rejects the output even when a SUMMARY line is mixed in. There is no per-guest CP command, no extra thread, no queue, and no CP Monitor or MONWRITE. The command list is fixed; the config cannot pass an arbitrary CP command.
+Each command runs at most once per `vmcp.interval` (default 60 seconds), on its own schedule. Values below 30 seconds are rejected. Each command has its own hard subprocess timeout (default 5 seconds, maximum 10). Each stream is read only up to 64 KiB. A command that writes more than that is killed, reaped, and counted as a failure of that command, so a huge reply cannot be buffered in memory. An HCP message with severity E rejects the output even when a SUMMARY line is mixed in. There is no per-guest CP command, no extra thread, no queue, and no CP Monitor or MONWRITE. The command list is fixed; the config cannot pass an arbitrary CP command.
 
-If a command is missing, times out, is rejected, or cannot be parsed, the next pass waits `interval * 2^n`, capped at 15 minutes. A clean pass resets that wait to the normal interval. `zvm.vmcp.cache_age` is computed when the snapshot is read, from a monotonic timestamp of the last pass, so it climbs between refreshes without another command.
+If a command is missing, times out, is rejected, or cannot be parsed, its series are dropped and its next run waits `interval * 2^n`, capped at 15 minutes, where n is its failure streak. The other commands keep their normal interval, so a missing class D privilege does not slow `INDICATE LOAD`. A successful run resets that command's wait to the normal interval and publishes its series again. The exporter does not serve a failed command's previous values: a missing series together with `zvm.vmcp.up` = 0 is the signal. `zvm.vmcp.cache_age` is computed when the snapshot is read, from the monotonic timestamp of the oldest command result, so it climbs between refreshes without another command.
 
 Worst case on a healthy system: three short CP queries a minute, each normally well under a second. The timeout budget is 15 seconds and is spent only if `vmcp` hangs. That is the whole z/VM cost of this collector.
 
@@ -392,7 +392,7 @@ s390 hypfs is not used. `INDICATE LOAD` already returns system CPU utilization i
 | `QUERY ALLOC SPOOL` | D | Spool totals. |
 | `INDICATE LOAD` | G (General User) | `AVGPROC` and the paging rate. |
 
-IBM's performance snapshot tells the operator to log on with class E because that procedure also uses other analyst commands. Class E does not by itself authorize `QUERY ALLOC` unless the installation has redefined command classes. Grant class D and class G, and confirm both on the system. An unauthorized command returns an HCP message. The exporter records the failure, serves the last good samples, and does not retry until the backoff expires.
+IBM's performance snapshot tells the operator to log on with class E because that procedure also uses other analyst commands. Class E does not by itself authorize `QUERY ALLOC` unless the installation has redefined command classes. Grant class D and class G, and confirm both on the system. An unauthorized command returns an HCP message. The exporter logs the failure, drops that command's series, and does not retry it until its backoff expires. The other commands keep running.
 
 ### Output assumptions to verify on a real system
 
