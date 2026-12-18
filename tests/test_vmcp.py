@@ -326,3 +326,123 @@ def test_power_state_calls_are_capped(mock_feilong) -> None:
     assert sample_values(snapshot, "zvm.guest.cpu.time", **{"zvm.guest.id": "LINUX01"}) == [
         509530870 / 1_000_000
     ]
+
+
+# QUERY ALLOC parity with Feilong's parser (openmainframeproject/feilong#995).
+
+_ALLOC_HEADER = (
+    "VOLID  RDEV      START        END  PAGES IN USE   PAGE USED\n"
+    "------ ---- ---------- ---------- ------ ------ ------ ----\n"
+)
+
+
+def _alloc(rows: str, summary: str) -> str:
+    return _ALLOC_HEADER + rows + summary
+
+
+def test_real_zvm74_output_uses_exact_extent_sums() -> None:
+    # Real z/VM 7.4 output from the review of feilong#995: both SUMMARY
+    # counts are abbreviated (4890K = 5,007,360; 3402K = 3,483,648).
+    parsed = parse_alloc(_fixture("query_alloc_page_zvm74.txt"))
+    assert parsed is not None
+    assert (parsed.allocated, parsed.used) == (10 * 500700, 3483256)
+
+
+def test_extent_on_volume_labeled_usable_is_counted() -> None:
+    text = _alloc(
+        "PAG001 1100          1       3338 500700 100000 100000  20%\n"
+        "USABLE 1101          1       3338 500700 200000 200000  40%\n",
+        "SUMMARY                            978K   293K          29%\n"
+        "USABLE                             978K   293K          29%\n",
+    )
+    parsed = parse_alloc(text)
+    assert parsed is not None
+    assert (parsed.allocated, parsed.used) == (1001400, 300000)
+
+
+def test_shared_spool_extent_keeps_summary() -> None:
+    text = _alloc(
+        "SPL001 2100          1       3338 500700 100000 100000  20%\n"
+        "SPL002 2101          1       3338 500700 200000 200000  40% SHARED\n",
+        "SUMMARY                            978K   293K          29%\n",
+    )
+    parsed = parse_alloc(text)
+    assert parsed is not None
+    assert (parsed.allocated, parsed.used) == (978 * 1024, 293 * 1024)
+
+
+def test_abbreviated_extent_keeps_summary() -> None:
+    text = _alloc(
+        "PAG001 1100          1      10016  1761K 100000 100000   6%\n",
+        "SUMMARY                            1761K 100000           6%\n",
+    )
+    parsed = parse_alloc(text)
+    assert parsed is not None
+    assert (parsed.allocated, parsed.used) == (1761 * 1024, 100000)
+
+
+def test_unrecognized_extent_line_cannot_lower_summary() -> None:
+    # The second extent line is garbled, so the sum of what was read is half
+    # of SUMMARY and does not round to it. SUMMARY is kept.
+    text = _alloc(
+        "PAG001 1100          1       3338 500700 100000 100000  20%\nPAG002 ???? garbled\n",
+        "SUMMARY                            978K   293K          29%\n",
+    )
+    parsed = parse_alloc(text)
+    assert parsed is not None
+    assert (parsed.allocated, parsed.used) == (978 * 1024, 293 * 1024)
+
+
+def test_exact_summary_wins_over_extents() -> None:
+    text = _alloc(
+        "PAG001 1100          1       3338 500700 100000 100000  20%\n",
+        "SUMMARY                           600840 100001          17%\n",
+    )
+    parsed = parse_alloc(text)
+    assert parsed is not None
+    assert (parsed.allocated, parsed.used) == (600840, 100001)
+
+
+def test_continuation_and_not_found_extents() -> None:
+    # Without vmcp, CP omits volid and rdev on a volume's later extents.
+    text = _alloc(
+        "PAG001 1100          1       1000 180000  10000  10000   6%\n"
+        "                  1001       2000 180000  20000  20000  11% DR\n"
+        "PAG009 1109          1       3338      0      0      0   0% NOT FOUND\n",
+        "SUMMARY                            352K    30000           8%\n",
+    )
+    parsed = parse_alloc(text)
+    assert parsed is not None
+    assert (parsed.allocated, parsed.used) == (360000, 30000)
+
+
+def test_no_summary_sums_extents_without_shared_or_not_found() -> None:
+    rows = (
+        "SPL001 2100          1       3338 500700 100000 100000  20%\n"
+        "SPL002 2101          1       3338 500700 200000 200000  40% SHARED\n"
+        "SPL003 2102          1       3338 500700      0      0   0% NOT FOUND\n"
+    )
+    parsed = parse_alloc(_alloc(rows, ""))
+    assert parsed is not None
+    assert (parsed.allocated, parsed.used) == (500700, 100000)
+
+
+def test_no_summary_unreadable_extent_is_no_total() -> None:
+    rows = (
+        "SPL001 2100          1       3338 500700 100000 100000  20%\n"
+        "SPL002 2101          1       3338      -      -      -   -\n"
+    )
+    assert parse_alloc(_alloc(rows, "")) is None
+
+
+def test_no_summary_all_not_found_is_zero() -> None:
+    rows = "PAG001 1100          1       3338      0      0      0   0% NOT FOUND\n"
+    parsed = parse_alloc(_alloc(rows, ""))
+    assert parsed is not None
+    assert (parsed.allocated, parsed.used) == (0, 0)
+
+
+def test_large_and_decimal_suffixes() -> None:
+    parsed = parse_alloc("SUMMARY 2T 1.5G 75%\n")
+    assert parsed is not None
+    assert (parsed.allocated, parsed.used) == (2 * 1024**4, int(1.5 * 1024**3))
