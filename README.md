@@ -354,6 +354,8 @@ These series are the parity path for the 2017 paging, spool, and system CPU metr
 
 There is one series per metric. Volume rows and per-processor `PROC` lines are not labels.
 
+Allocated and used come from CP's `SUMMARY` line. z/VM 7.3 and later abbreviate large counts (`4890K` is 5,007,360 pages, base 1024) and round them. When `SUMMARY` is abbreviated, the exact sums of the extent rows replace it, but only when every extent row is exact, no extent is `SHARED`, and the sums round to `SUMMARY` within one suffix unit. Without a `SUMMARY` line the extent rows are summed, leaving out `SHARED` and `NOT FOUND` extents. These are the rules of Feilong's own `QUERY ALLOC` parser ([feilong#995](https://github.com/openmainframeproject/feilong/pull/995)), so both sources report the same totals.
+
 ## Performance impact
 
 A Prometheus scrape, including many concurrent scrapes, reads the last snapshot. It does not call Feilong and it does not run CP. One background loop collects on `scrape_interval` (default 60 seconds).

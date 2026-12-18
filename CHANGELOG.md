@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `QUERY ALLOC` parsing follows Feilong's parser, so `zvm.paging.*` and `zvm.spool.*` match Feilong's host info. An extent on a volume labeled `USABLE` was skipped as the usable summary line. A `SHARED` spool extent was summed. An extent line that did not parse lowered the total, and continuation lines without a volid were dropped. An exact `SUMMARY` is now kept, and abbreviated `SUMMARY` counts are replaced by the extent sums only when those sums round to them. Counts with `T`/`P` or decimal suffixes parse. A real z/VM 7.4 `QUERY ALLOC PAGE` response is a test fixture.
 - `zvm.exporter.guest` is `VM00 Name`, the guest userid of this Linux. A higher VM level is an outer hypervisor. `zvm.hypervisor` stays `VM00 Control Program`.
 
 ## [0.2.0] - 2026-11-18
