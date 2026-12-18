@@ -396,11 +396,11 @@ IBM's performance snapshot tells the operator to log on with class E because tha
 
 ### Output assumptions to verify on a real system
 
-The fixtures are the examples in the z/VM 7.3 performance snapshot, plus an older `INDICATE LOAD` layout. Confirm these on the system you run:
+The fixtures are the examples in the z/VM 7.3 performance snapshot, an older `INDICATE LOAD` layout, and one real z/VM 7.4 `QUERY ALLOC PAGE` response. Confirm these on the system you run:
 
-* Volume rows are `volid rdev start end total in-use high percent`, with an optional note such as `DUMP`.
-* When every volume row is an unscaled integer, those rows are summed. On the published examples that sum matches "in use" exactly and is tighter than `SUMMARY`, because CP rounds a large `SUMMARY` with `K` = 1024, `M` = 1024 squared, and `G` = 1024 cubed.
-* If the volume list is missing, or a row is already scaled, `SUMMARY`'s first two numbers are allocated and used. `USABLE` is ignored. It can exclude drained or dump space.
+* Volume rows are `volid rdev start end total in-use high percent`, with an optional note such as `DUMP`, `SHARED`, or `NOT FOUND`. A volume's later extents can omit `volid` and `rdev`.
+* Suffixes are powers of 1024 (`K`, `M`, `G`, `T`, `P`). Allocated and used follow the `SUMMARY` rules under [Paging, spool, and system CPU](#paging-spool-and-system-cpu-vmcp-off-by-default): an exact `SUMMARY` is used as is, and an abbreviated one is replaced by the exact extent sums only under the conditions listed there.
+* The `USABLE` summary line is not used. A volume row whose volid is `USABLE` is an extent.
 * `AVGPROC-nnn% cc` is the system utilization and the processor count. `PROC` lines are not exported.
 * `PAGING-nnnn/SEC` is an instantaneous rate, not a counter.
 
