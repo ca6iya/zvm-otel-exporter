@@ -3,7 +3,9 @@
 
 """Local z/VM paging, spool, and system CPU via the ``vmcp`` command.
 
-Three CP commands run, sequentially, at most once per ``vmcp.interval``:
+Three CP commands run, sequentially, each at most once per ``vmcp.interval``.
+Each command has its own schedule: one that fails backs off on its own and
+the others keep their interval.
 
 * ``QUERY ALLOC PAGE`` (privilege class D)
 * ``QUERY ALLOC SPOOL`` (privilege class D)
@@ -47,6 +49,11 @@ _COMMANDS = (
 # QUERY ALLOC parsing follows Feilong's parser (openmainframeproject/feilong#995)
 # so both report the same totals. CP abbreviates large counts with a suffix
 # (4890K) and rounds them; the base is 1024.
+_NO_RESULT = {
+    "page": "paging totals",
+    "spool": "spool totals",
+    "load": "AVGPROC value",
+}
 _ALLOC_SUFFIX = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4, "P": 1024**5}
 _ALLOC_COUNT = re.compile(r"(\d+(?:\.\d+)?)([KMGTP])?\Z", re.IGNORECASE)
 _VOLID = re.compile(r"[A-Z0-9@#$]{1,6}\Z", re.IGNORECASE)
@@ -95,6 +102,16 @@ class _AllocExtent:
     used: _AllocCount | None
     shared: bool
     not_found: bool
+
+
+@dataclass
+class _CommandState:
+    """Schedule and health of one vmcp command."""
+
+    next_run: float = 0.0
+    last_run: float = 0.0
+    failures: int = 0
+    ok: bool = False
 
 
 @dataclass(frozen=True)
@@ -156,22 +173,25 @@ class VmcpSource:
         self._runner = runner or SubprocessRunner(config.command)
         self._clock = clock or time.monotonic
         self._lock = threading.Lock()
-        self._next_run = 0.0
-        self._last_run = 0.0
+        self._states = {name: _CommandState() for name, _args in _COMMANDS}
         self._duration = 0.0
-        self._failures = 0
-        self._ok = False
         self._page: AllocStats | None = None
         self._spool: AllocStats | None = None
         self._load: LoadStats | None = None
 
     @property
     def cached_at(self) -> float | None:
-        """Monotonic time of the last command pass, or None before the first pass."""
+        """Monotonic time of the oldest command result, or None before every command ran.
 
-        if self._last_run <= 0:
+        Each command has its own schedule, so this is the last run of the
+        command that ran longest ago, and ``zvm.vmcp.cache_age`` is the age of
+        the oldest result.
+        """
+
+        runs = [state.last_run for state in self._states.values()]
+        if min(runs) <= 0:
             return None
-        return self._last_run
+        return min(runs)
 
     @property
     def clock(self) -> Callable[[], float]:
@@ -182,52 +202,80 @@ class VmcpSource:
         if not self._lock.acquire(blocking=False):
             return self._reading(host, now)
         try:
-            if now >= self._next_run:
+            if any(now >= state.next_run for state in self._states.values()):
                 self._refresh(now)
             return self._reading(host, now)
         finally:
             self._lock.release()
 
     def _refresh(self, now: float) -> None:
+        """Run the commands that are due, each on its own schedule.
+
+        A command that fails, returns a CP error, or does not parse backs off
+        on its own (``interval * 2**failures``, capped), and its samples are
+        dropped until it succeeds again. The other commands keep their
+        interval, so a missing class D privilege does not slow ``INDICATE
+        LOAD``.
+        """
+
         started = self._clock()
-        texts: dict[str, str] = {}
-        failed = False
+        ran = False
         for name, args in _COMMANDS:
-            result = self._runner.run(args, self._config.timeout)
-            reason = _failure_reason(result)
-            if reason is None and _cp_error(result.stdout):
-                reason = "cp error"
-            if reason is not None:
-                failed = True
-                texts[name] = ""
-                log.warning("vmcp %s failed: %s", " ".join(args), reason)
+            state = self._states[name]
+            if now < state.next_run:
                 continue
-            texts[name] = result.stdout
-        self._duration = max(0.0, self._clock() - started)
-        self._page = parse_alloc(texts.get("page", ""))
-        self._spool = parse_alloc(texts.get("spool", ""))
-        self._load = parse_load(texts.get("load", ""))
-        if self._page is None and texts.get("page"):
-            failed = True
-            log.warning("vmcp QUERY ALLOC PAGE returned no paging totals")
-        if self._spool is None and texts.get("spool"):
-            failed = True
-            log.warning("vmcp QUERY ALLOC SPOOL returned no spool totals")
-        if self._load is None and texts.get("load"):
-            failed = True
-            log.warning("vmcp INDICATE LOAD returned no AVGPROC value")
-        if self._page is None or self._spool is None or self._load is None:
-            failed = True
-        self._last_run = self._clock()
-        if failed:
-            self._failures += 1
-            delay = min(self._config.interval * (2**self._failures), _BACKOFF_CAP)
-            self._next_run = now + max(delay, self._config.interval)
-            self._ok = False
-            return
-        self._failures = 0
-        self._next_run = now + self._config.interval
-        self._ok = True
+            ran = True
+            ok = self._run_command(name, args)
+            state.last_run = self._clock()
+            if ok:
+                state.failures = 0
+                state.ok = True
+                state.next_run = now + self._config.interval
+            else:
+                state.failures += 1
+                state.ok = False
+                delay = min(self._config.interval * (2**state.failures), _BACKOFF_CAP)
+                state.next_run = now + max(delay, self._config.interval)
+        if ran:
+            self._duration = max(0.0, self._clock() - started)
+
+    def _run_command(self, name: str, args: tuple[str, ...]) -> bool:
+        """Run one command and store its parsed result, or None on failure."""
+
+        result = self._runner.run(args, self._config.timeout)
+        reason = _failure_reason(result)
+        if reason is None and _cp_error(result.stdout):
+            reason = "cp error"
+        text = ""
+        if reason is not None:
+            log.warning("vmcp %s failed: %s", " ".join(args), reason)
+        else:
+            text = result.stdout
+        if name == "load":
+            self._load = parse_load(text)
+            parsed = self._load is not None
+        else:
+            stats = parse_alloc(text)
+            if name == "page":
+                self._page = stats
+            else:
+                self._spool = stats
+            parsed = stats is not None
+        if reason is None and not parsed:
+            log.warning("vmcp %s returned no %s", " ".join(args), _NO_RESULT[name])
+        return reason is None and parsed
+
+    @property
+    def _ok(self) -> bool:
+        return all(state.ok for state in self._states.values())
+
+    @property
+    def _failures(self) -> int:
+        return max(state.failures for state in self._states.values())
+
+    @property
+    def _last_run(self) -> float:
+        return self.cached_at or 0.0
 
     def _reading(self, host: str, now: float) -> VmcpReading:
         label = host or self._config.host_name or "local"

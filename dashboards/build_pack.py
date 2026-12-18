@@ -577,7 +577,7 @@ groups:
           severity: warning
         annotations:
           summary: vmcp commands are failing
-          description: The last vmcp pass did not succeed. Paging, spool, and system CPU utilization are missing or old. Privilege class D is required for QUERY ALLOC.
+          description: At least one vmcp command failed on its last run. Its series (paging, spool, or system CPU) are missing until it succeeds. Privilege class D is required for QUERY ALLOC.
       - alert: ZvmVmcpCacheStale
         expr: zvm_vmcp_cache_age_seconds > 900
         for: 10m
@@ -585,7 +585,7 @@ groups:
           severity: warning
         annotations:
           summary: vmcp cache is older than 15 minutes
-          description: Cache age stayed above 900 seconds. The command pass is backing off or not running.
+          description: Cache age stayed above 900 seconds. A command is backing off or vmcp collection is not running.
       - alert: ZvmVmcpFailures
         expr: zvm_vmcp_consecutive_failures > 2
         for: 15m
@@ -600,8 +600,8 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: vmcp command pass is slow
-          description: The last pass took more than 10 seconds. That is close to the timeout budget and adds load. Check that vmcp is not hanging.
+          summary: vmcp commands are slow
+          description: The last run of the due commands took more than 10 seconds. That is close to the timeout budget and adds load. Check that vmcp is not hanging.
   - name: zvm.capacity
     rules:
       - alert: ZvmCpuHigh

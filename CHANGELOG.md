@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Each vmcp command backs off on its own (#26). One failing command, such as `QUERY ALLOC` without class D, no longer delays `INDICATE LOAD` and the other `QUERY ALLOC` by up to 15 minutes. `zvm.vmcp.up`, `zvm.vmcp.cache_age`, `zvm.vmcp.command_duration`, and `zvm.vmcp.consecutive_failures` keep their names and alerts, now computed over the three commands. The README no longer says that a failed command's last good samples are served; they are dropped, as before.
 - `QUERY ALLOC` parsing follows Feilong's parser, so `zvm.paging.*` and `zvm.spool.*` match Feilong's host info. An extent on a volume labeled `USABLE` was skipped as the usable summary line. A `SHARED` spool extent was summed. An extent line that did not parse lowered the total, and continuation lines without a volid were dropped. An exact `SUMMARY` is now kept, and abbreviated `SUMMARY` counts are replaced by the extent sums only when those sums round to them. Counts with `T`/`P` or decimal suffixes parse. A real z/VM 7.4 `QUERY ALLOC PAGE` response is a test fixture.
 - `zvm.exporter.guest` is `VM00 Name`, the guest userid of this Linux. A higher VM level is an outer hypervisor. `zvm.hypervisor` stays `VM00 Control Program`.
 

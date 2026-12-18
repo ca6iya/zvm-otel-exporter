@@ -27,7 +27,7 @@ class Sample:
 class Snapshot:
     """Result of one scrape, including exporter self-metrics.
 
-    ``vmcp_cached_at`` is the monotonic time of the last vmcp command pass.
+    ``vmcp_cached_at`` is the monotonic time of the oldest vmcp command result.
     Prometheus scrapes and OTLP exports recompute ``zvm.vmcp.cache_age`` from
     that timestamp so the age climbs between refreshes without another CP call.
     """
