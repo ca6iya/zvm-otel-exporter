@@ -36,6 +36,8 @@ fn recovered_frames_survive_overflow_and_a_collector_reset() {
 
     let snapshot = Snapshot {
         resource: vec![("zvm.lpar.name".to_string(), "ZVMLPAR1".to_string())],
+        histograms: Vec::new(),
+        dispatch_seconds: Vec::new(),
         points: parsed
             .guests
             .iter()
@@ -50,7 +52,7 @@ fn recovered_frames_survive_overflow_and_a_collector_reset() {
             })
             .collect(),
     };
-    let body = otlp::metrics_json(&snapshot, 30);
+    let body = otlp::metrics_json(&snapshot, 30, zvm_agent::histogram::Temporality::Cumulative);
     assert!(body.contains("LINUX1"));
     assert!(body.contains("LINUX2"));
 

@@ -2,15 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::env;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use zvm_agent::config::{self, AgentSettings};
 use zvm_agent::contract::{self, Origin};
 use zvm_agent::error::{Error, Result};
 use zvm_agent::health::{self, Stats};
-use zvm_agent::monitor::MONREADER_ABSENT;
+use zvm_agent::histogram::{Histogram, Temporality};
+use zvm_agent::monitor::{DomainSet, MONREADER_ABSENT};
 use zvm_agent::otlp;
 use zvm_agent::queue::{self, Backoff, Batch, Ring};
 use zvm_agent::signals;
@@ -55,6 +58,9 @@ fn run(args: Vec<String>) -> Result<()> {
     let mut print = false;
     let mut endpoint = None;
     let mut interval = None;
+    let mut config_path = None;
+    let mut temporality = Temporality::Cumulative;
+    let mut domains = DomainSet::all();
     let mut export = ExportOptions {
         queue_size: 8,
         backoff_initial: Duration::from_secs(1),
@@ -105,6 +111,13 @@ fn run(args: Vec<String>) -> Result<()> {
                 export.flush_timeout = Duration::from_secs(seconds);
             }
             "--health-addr" => export.health_addr = Some(need(&args, &mut index, arg)?),
+            "--config" => config_path = Some(need(&args, &mut index, arg)?),
+            "--temporality" => {
+                let value = need(&args, &mut index, arg)?;
+                temporality = Temporality::parse(&value)
+                    .ok_or_else(|| Error::new("--temporality must be cumulative or delta"))?;
+            }
+            "--domains" => domains = DomainSet::parse(&need(&args, &mut index, arg)?)?,
             other => {
                 return Err(Error::new(format!("unknown argument {other}. {HELP_HINT}")));
             }
@@ -127,9 +140,24 @@ fn run(args: Vec<String>) -> Result<()> {
     if export.post_timeout.is_zero() || export.flush_timeout.is_zero() {
         return Err(Error::new("timeouts must be at least 1 second"));
     }
-    if endpoint.is_none() {
+    let mut live = AgentSettings {
+        endpoint,
+        batch_size: export.queue_size,
+        flush_interval: interval.unwrap_or(Duration::from_secs(10)),
+        temporality,
+        domains,
+    };
+    if let Some(path) = &config_path {
+        let overlay = config::load_file(Path::new(path), &live)?;
+        if overlay.flush_interval_set && !once {
+            interval = Some(overlay.settings.flush_interval);
+        }
+        live = overlay.settings;
+    }
+    if live.endpoint.is_none() {
         print = true;
     }
+    paths.domains = live.domains;
     signals::install();
     let stats = Arc::new(Stats::default());
     let health_server = match &export.health_addr {
@@ -140,31 +168,55 @@ fn run(args: Vec<String>) -> Result<()> {
         }
         None => None,
     };
-    let mut ring = Ring::new(export.queue_size);
+    let mut ring = Ring::new(live.batch_size);
     let mut backoff = Backoff::new(export.backoff_initial, export.backoff_max);
     let mut unknown_starts = snapshot::UnknownStarts::default();
-    let pause = interval.unwrap_or(Duration::from_secs(10));
+    let mut dispatch_hist = Histogram::dispatch();
+    let mut scrape_hist = Histogram::scrape();
+    let mut pause = live.flush_interval;
     let mut next_scrape = Instant::now();
     let mut next_export = Instant::now();
     loop {
         if signals::stop_requested() {
             break;
         }
+        if signals::take_reload() {
+            reload_config(
+                config_path.as_deref(),
+                &mut live,
+                &mut pause,
+                &mut next_scrape,
+                &mut paths,
+                &mut ring,
+                &mut unknown_starts,
+                &mut dispatch_hist,
+                &mut scrape_hist,
+            );
+        }
         if Instant::now() >= next_scrape {
             let began = Instant::now();
+            paths.domains = live.domains;
             let mut snapshot = snapshot::collect(&paths)?;
             let elapsed = began.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
             stats.set_scrape_ns(elapsed);
             let now = snapshot::unix_nanos();
-            unknown_starts.rebase(&mut snapshot, now);
-            let body = otlp::metrics_json(&snapshot, now);
+            for sample in &snapshot.dispatch_seconds {
+                dispatch_hist.observe(*sample, now);
+            }
+            scrape_hist.observe(elapsed as f64 / 1_000_000_000.0, now);
+            snapshot.histograms = vec![
+                dispatch_hist.view(live.temporality, now),
+                scrape_hist.view(live.temporality, now),
+            ];
+            unknown_starts.apply(&mut snapshot, now, live.temporality);
+            let body = otlp::metrics_json(&snapshot, now, live.temporality);
             if print {
                 println!("{body}");
             }
-            if endpoint.is_some() {
+            if live.endpoint.is_some() {
                 let dropped = ring.push(Batch {
                     body,
-                    samples: snapshot.points.len() as u64,
+                    samples: snapshot.points.len() as u64 + snapshot.histograms.len() as u64,
                 });
                 if dropped > 0 {
                     stats.add_dropped(dropped);
@@ -175,10 +227,10 @@ fn run(args: Vec<String>) -> Result<()> {
             next_scrape = Instant::now() + pause;
         }
         if once || interval.is_none() {
-            if let Some(endpoint) = &endpoint {
+            if let Some(endpoint) = live.endpoint.clone() {
                 flush(
                     &mut ring,
-                    endpoint,
+                    &endpoint,
                     &mut backoff,
                     export.post_timeout,
                     export.flush_timeout,
@@ -189,9 +241,9 @@ fn run(args: Vec<String>) -> Result<()> {
             drop(health_server);
             return Ok(());
         }
-        if let Some(endpoint) = &endpoint {
+        if let Some(endpoint) = live.endpoint.clone() {
             if Instant::now() >= next_export {
-                let failed = send_ready(&mut ring, endpoint, export.post_timeout, &stats);
+                let failed = send_ready(&mut ring, &endpoint, export.post_timeout, &stats);
                 if failed {
                     let delay = backoff.next();
                     next_export = Instant::now() + delay;
@@ -205,17 +257,17 @@ fn run(args: Vec<String>) -> Result<()> {
                 }
             }
         }
-        let wake = if endpoint.is_some() {
+        let wake = if live.endpoint.is_some() {
             next_scrape.min(next_export)
         } else {
             next_scrape
         };
         sleep_until(wake);
     }
-    if let Some(endpoint) = &endpoint {
+    if let Some(endpoint) = live.endpoint.clone() {
         flush(
             &mut ring,
-            endpoint,
+            &endpoint,
             &mut backoff,
             export.post_timeout,
             export.flush_timeout,
@@ -301,8 +353,50 @@ fn flush(
     Ok(())
 }
 
+fn reload_config(
+    config_path: Option<&str>,
+    live: &mut AgentSettings,
+    pause: &mut Duration,
+    next_scrape: &mut Instant,
+    paths: &mut Paths,
+    ring: &mut Ring,
+    unknown_starts: &mut snapshot::UnknownStarts,
+    dispatch_hist: &mut Histogram,
+    scrape_hist: &mut Histogram,
+) {
+    let Some(path) = config_path else {
+        eprintln!("zvm-agent: SIGHUP ignored; pass --config to enable reload");
+        return;
+    };
+    match config::load_file(Path::new(path), live) {
+        Ok(overlay) => {
+            if overlay.settings.temporality != live.temporality {
+                unknown_starts.reset_delta();
+                let now = snapshot::unix_nanos();
+                dispatch_hist.align_delta(now);
+                scrape_hist.align_delta(now);
+            }
+            if overlay.settings.flush_interval != live.flush_interval {
+                *next_scrape = Instant::now() + overlay.settings.flush_interval;
+            }
+            ring.set_capacity(overlay.settings.batch_size);
+            *live = overlay.settings;
+            *pause = live.flush_interval;
+            paths.domains = live.domains;
+            eprintln!(
+                "zvm-agent: reloaded config (batch {}, interval {}ms, {}, domains {})",
+                live.batch_size,
+                live.flush_interval.as_millis(),
+                live.temporality.name(),
+                live.domains.names()
+            );
+        }
+        Err(err) => eprintln!("zvm-agent: config reload failed: {err}"),
+    }
+}
+
 fn sleep_until(deadline: Instant) {
-    while !signals::stop_requested() && Instant::now() < deadline {
+    while !signals::stop_requested() && !signals::reload_requested() && Instant::now() < deadline {
         let slice = deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(200));
@@ -350,6 +444,8 @@ zvm-agent reads this Linux guest and exports OTLP metrics.
             [--interval SECONDS] [--otlp-timeout SECONDS]
             [--queue-size N] [--backoff-initial-ms N] [--backoff-max-ms N]
             [--flush-timeout SECONDS] [--health-addr HOST:PORT]
+            [--config PATH] [--temporality cumulative|delta]
+            [--domains guest,system,processor,storage,user,dasd]
             [--proc-root PATH] [--sysinfo PATH] [--hypfs PATH]
             [--monitor-file PATH] [--monitor-frames PATH]
             [--host-name NAME] [--system-name NAME] [--guest-name USERID]
@@ -357,13 +453,21 @@ zvm-agent reads this Linux guest and exports OTLP metrics.
 
 --proc-root defaults to /proc. Missing /proc/sysinfo and a missing hypfs
 file are skipped. --monitor-file is a fixture of 'USERID MICROSECONDS' lines.
---monitor-frames is a file of 24-byte synthetic monitor frames. Malformed
-frames are skipped. Neither input reads /dev/monreader. --monreader is rejected.
+--monitor-frames is a file of synthetic monitor frames. Version 1 guest CPU
+frames are 24 bytes. Version 2 frames add system, processor, storage, user,
+and DASD domains. A truncated or unknown record is counted and does not hide
+the next intact frame. --domains chooses which of those domains are exported.
+Neither input reads /dev/monreader. --monreader is rejected.
 
 OTLP batches sit in a bounded queue. A collector that is down is retried
 with exponential backoff. SIGTERM and SIGINT flush that queue before exit.
+SIGHUP reloads --config (endpoint, batch size, flush interval, temporality,
+and enabled domains) without dropping batches already queued and without
+restarting /healthz. --temporality is cumulative or delta. Histograms use
+explicit buckets. Cumulative is the default.
 
 zvm.linux.cpu.time is /proc/stat. zvm.linux.hypfs.guest.cpu.time is DIAG 2FC.
 zvm.monitor.guest.cpu.time is the fixture or the synthetic frames.
+zvm.monitor.dispatch.latency and zvm.agent.scrape.duration are histograms.
 zvm.guest.cpu.time stays in the Feilong exporter."
 }
