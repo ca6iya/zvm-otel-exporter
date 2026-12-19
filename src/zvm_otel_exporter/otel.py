@@ -22,6 +22,7 @@ from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
 
 from zvm_otel_exporter import __version__
+from zvm_otel_exporter.batch import ExporterStats, QueuedMetricExporter
 from zvm_otel_exporter.catalog import CATALOG
 from zvm_otel_exporter.config import OtlpConfig
 from zvm_otel_exporter.models import samples_for_export
@@ -50,9 +51,12 @@ class SnapshotStore:
 @dataclass
 class OtelRuntime:
     provider: MeterProvider
+    exporter: QueuedMetricExporter
 
     def force_flush(self, timeout_millis: int = 10000) -> bool:
-        return self.provider.force_flush(timeout_millis=timeout_millis)
+        collected = self.provider.force_flush(timeout_millis=timeout_millis)
+        drained = self.exporter.force_flush(timeout_millis=timeout_millis)
+        return collected is not False and drained
 
     def shutdown(self) -> None:
         self.provider.shutdown()
@@ -147,12 +151,13 @@ def start_otel(
     store: SnapshotStore,
     export_interval_ms: int,
     resource_attributes: dict[str, str] | None = None,
+    stats: ExporterStats | None = None,
 ) -> OtelRuntime:
     endpoint = metrics_endpoint(config.endpoint, config.protocol)
     headers = dict(config.headers)
     if config.protocol == "grpc":
         insecure = config.insecure or endpoint.startswith("http://")
-        exporter = GrpcExporter(
+        inner = GrpcExporter(
             endpoint=endpoint,
             insecure=insecure,
             headers=headers or None,
@@ -163,11 +168,19 @@ def start_otel(
             OTLPMetricExporter as HttpExporter,
         )
 
-        exporter = HttpExporter(
+        inner = HttpExporter(
             endpoint=endpoint,
             headers=headers or None,
             timeout=config.timeout,
         )
+    exporter = QueuedMetricExporter(
+        inner,
+        capacity=config.queue_size,
+        initial=config.backoff_initial,
+        maximum=config.backoff_max,
+        timeout_millis=max(1, int(config.timeout * 1000)),
+        stats=stats,
+    )
     reader = PeriodicExportingMetricReader(
         exporter,
         export_interval_millis=export_interval_ms,
@@ -184,7 +197,7 @@ def start_otel(
     )
     meter = provider.get_meter("zvm-otel-exporter", __version__)
     _register(meter, store)
-    return OtelRuntime(provider)
+    return OtelRuntime(provider, exporter)
 
 
 def _register(meter, store: SnapshotStore) -> None:

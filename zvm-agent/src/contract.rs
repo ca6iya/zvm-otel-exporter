@@ -99,7 +99,7 @@ pub fn contract() -> &'static [Series] {
             name: MONITOR_GUEST_CPU_TIME,
             origin: Origin::MonitorFixture,
             unit: "s",
-            note: "Cumulative virtual CPU from the monitor fixture. Not /dev/monreader.",
+            note: "Cumulative virtual CPU from the monitor fixture or a synthetic frame. Not /dev/monreader.",
         },
         Series {
             name: "zvm.guest.cpu.time",

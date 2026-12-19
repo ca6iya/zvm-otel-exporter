@@ -109,8 +109,9 @@ flowchart LR
 One process scrapes on an interval and keeps the latest snapshot in memory. `/metrics` renders that snapshot. A scrape never starts a new Feilong or CP collection of its own. An optional `vmcp` collector, off by default, adds paging, spool, and system CPU from the local Linux on Z guest.
 
 * The Prometheus registry renders that snapshot when something scrapes `/metrics`. The default listen port is 9110, matching the old exporter.
-* When OTLP is enabled, observable instruments read the same snapshot and a periodic reader exports them.
-* If Feilong cannot be reached, the process stays up, `/metrics` and `/health` still answer, `zvm.exporter.up` is 0, and the previous z/VM series stay available with `zvm.exporter.scrape.stale` set to 1.
+* When OTLP is enabled, observable instruments read the same snapshot and a periodic reader exports them. Each export is accepted into a bounded queue (default 8 batches, `otlp.queue_size`). A collector that does not accept a batch stays in the queue and is retried with exponential backoff (`otlp.backoff_initial`, `otlp.backoff_max`). A full queue drops the oldest batch. `SIGTERM` and `SIGINT` flush the queue within the shutdown budget. Batches still queued when that budget expires are dropped and counted on `zvm_exporter_samples_dropped_total`.
+* `/healthz` is a liveness check on the Prometheus port, so it is served only when Prometheus is enabled. It stays up when Feilong is down. `/metrics` also publishes `zvm_exporter_samples_exported_total`, `zvm_exporter_samples_dropped_total`, and `zvm_exporter_buffer_depth`. Scrape duration is the existing `zvm_exporter_scrape_duration_seconds` series.
+* If Feilong cannot be reached, the process stays up, `/metrics`, `/health`, and `/healthz` still answer, `zvm.exporter.up` is 0, and the previous z/VM series stay available with `zvm.exporter.scrape.stale` set to 1.
 
 Feilong authentication is the admin-token flow. `POST /token` sends the long-lived token from `/etc/zvmsdk/token.dat` in the `X-Admin-Token` header. Feilong returns a session token in `X-Auth-Token`. The exporter caches that session token and exchanges a new one after a single HTTP 401. Set `auth: none` only when the Feilong server has token checks disabled.
 

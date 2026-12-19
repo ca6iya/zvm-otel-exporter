@@ -71,7 +71,7 @@ Privileges: class B for `QUERY OVERCOMMIT`. Class D and class G, which the curre
 
 ## 5. CP Monitor via the Linux monreader driver
 
-Status: proposed as a separate optional component. The guest-file half is started in [`zvm-agent/`](zvm-agent/README.md). Monitor input there is a fixture. `/dev/monreader` is not opened. To be validated on a test system.
+Status: proposed as a separate optional component. The guest-file half is started in [`zvm-agent/`](zvm-agent/README.md). Monitor input there is a text fixture or a synthetic frame file. Malformed frames are skipped. `/dev/monreader` is not opened. To be validated on a test system.
 
 Rationale: monitor records are what PerfKit and Data Pump already use. A `monreader` reader would let this project offer the same class of data to Prometheus, Grafana, and OpenTelemetry. It complements those products. It does not replace them.
 

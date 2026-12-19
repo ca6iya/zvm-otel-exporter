@@ -3,12 +3,17 @@
 
 use std::env;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use zvm_agent::contract::{self, Origin};
+use zvm_agent::error::{Error, Result};
+use zvm_agent::health::{self, Stats};
 use zvm_agent::monitor::MONREADER_ABSENT;
 use zvm_agent::otlp;
+use zvm_agent::queue::{self, Backoff, Batch, Ring};
+use zvm_agent::signals;
 use zvm_agent::snapshot::{self, Paths};
 
 fn main() -> ExitCode {
@@ -21,13 +26,22 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: Vec<String>) -> zvm_agent::error::Result<()> {
+struct ExportOptions {
+    queue_size: usize,
+    backoff_initial: Duration,
+    backoff_max: Duration,
+    post_timeout: Duration,
+    flush_timeout: Duration,
+    health_addr: Option<String>,
+}
+
+fn run(args: Vec<String>) -> Result<()> {
     if args
         .iter()
         .any(|arg| arg == "--monreader" || arg == "--help" || arg == "-h")
     {
         if args.iter().any(|arg| arg == "--monreader") {
-            return Err(zvm_agent::error::Error::new(MONREADER_ABSENT));
+            return Err(Error::new(MONREADER_ABSENT));
         }
         println!("{}", help());
         return Ok(());
@@ -41,6 +55,14 @@ fn run(args: Vec<String>) -> zvm_agent::error::Result<()> {
     let mut print = false;
     let mut endpoint = None;
     let mut interval = None;
+    let mut export = ExportOptions {
+        queue_size: 8,
+        backoff_initial: Duration::from_secs(1),
+        backoff_max: Duration::from_secs(60),
+        post_timeout: Duration::from_secs(10),
+        flush_timeout: Duration::from_secs(10),
+        health_addr: None,
+    };
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -49,14 +71,9 @@ fn run(args: Vec<String>) -> zvm_agent::error::Result<()> {
             "--print" => print = true,
             "--otlp-endpoint" => endpoint = Some(need(&args, &mut index, arg)?),
             "--interval" => {
-                let text = need(&args, &mut index, arg)?;
-                let seconds: u64 = text.parse().map_err(|_| {
-                    zvm_agent::error::Error::new("--interval must be a whole number of seconds")
-                })?;
+                let seconds = whole(&need(&args, &mut index, arg)?, "--interval")?;
                 if seconds == 0 {
-                    return Err(zvm_agent::error::Error::new(
-                        "--interval must be at least 1 second",
-                    ));
+                    return Err(Error::new("--interval must be at least 1 second"));
                 }
                 interval = Some(Duration::from_secs(seconds));
             }
@@ -64,49 +81,248 @@ fn run(args: Vec<String>) -> zvm_agent::error::Result<()> {
             "--proc-root" => paths.proc_root = need(&args, &mut index, arg)?.into(),
             "--hypfs" => paths.hypfs = need(&args, &mut index, arg)?.into(),
             "--monitor-file" => paths.monitor_file = Some(need(&args, &mut index, arg)?.into()),
+            "--monitor-frames" => paths.monitor_frames = Some(need(&args, &mut index, arg)?.into()),
             "--host-name" => paths.host_name = need(&args, &mut index, arg)?,
             "--system-name" => paths.system_name = need(&args, &mut index, arg)?,
             "--guest-name" => paths.guest_name = need(&args, &mut index, arg)?,
+            "--queue-size" => {
+                export.queue_size = whole(&need(&args, &mut index, arg)?, "--queue-size")? as usize
+            }
+            "--backoff-initial-ms" => {
+                let millis = whole(&need(&args, &mut index, arg)?, "--backoff-initial-ms")?;
+                export.backoff_initial = Duration::from_millis(millis);
+            }
+            "--backoff-max-ms" => {
+                let millis = whole(&need(&args, &mut index, arg)?, "--backoff-max-ms")?;
+                export.backoff_max = Duration::from_millis(millis);
+            }
+            "--otlp-timeout" => {
+                let seconds = whole(&need(&args, &mut index, arg)?, "--otlp-timeout")?;
+                export.post_timeout = Duration::from_secs(seconds);
+            }
+            "--flush-timeout" => {
+                let seconds = whole(&need(&args, &mut index, arg)?, "--flush-timeout")?;
+                export.flush_timeout = Duration::from_secs(seconds);
+            }
+            "--health-addr" => export.health_addr = Some(need(&args, &mut index, arg)?),
             other => {
-                return Err(zvm_agent::error::Error::new(format!(
-                    "unknown argument {other}. {HELP_HINT}"
-                )))
+                return Err(Error::new(format!("unknown argument {other}. {HELP_HINT}")));
             }
         }
         index += 1;
     }
+    if paths.monitor_file.is_some() && paths.monitor_frames.is_some() {
+        return Err(Error::new(
+            "pass either --monitor-file or --monitor-frames, not both",
+        ));
+    }
+    if export.queue_size == 0 || export.queue_size > 1024 {
+        return Err(Error::new("--queue-size must be from 1 to 1024"));
+    }
+    if export.backoff_initial.is_zero() || export.backoff_max < export.backoff_initial {
+        return Err(Error::new(
+            "--backoff-initial-ms must be positive and not above --backoff-max-ms",
+        ));
+    }
+    if export.post_timeout.is_zero() || export.flush_timeout.is_zero() {
+        return Err(Error::new("timeouts must be at least 1 second"));
+    }
     if endpoint.is_none() {
         print = true;
     }
-    let mut unknown_starts = snapshot::UnknownStarts::default();
-    loop {
-        let began = Instant::now();
-        let mut snapshot = snapshot::collect(&paths)?;
-        let now = snapshot::unix_nanos();
-        unknown_starts.rebase(&mut snapshot, now);
-        let body = otlp::metrics_json(&snapshot, now);
-        if print {
-            println!("{body}");
+    signals::install();
+    let stats = Arc::new(Stats::default());
+    let health_server = match &export.health_addr {
+        Some(addr) => {
+            let server = health::spawn(addr, Arc::clone(&stats))?;
+            eprintln!("zvm-agent: health http://{}/healthz", server.addr);
+            Some(server)
         }
-        if let Some(endpoint) = &endpoint {
-            otlp::post_metrics(endpoint, &body, Duration::from_secs(10))?;
+        None => None,
+    };
+    let mut ring = Ring::new(export.queue_size);
+    let mut backoff = Backoff::new(export.backoff_initial, export.backoff_max);
+    let mut unknown_starts = snapshot::UnknownStarts::default();
+    let pause = interval.unwrap_or(Duration::from_secs(10));
+    let mut next_scrape = Instant::now();
+    let mut next_export = Instant::now();
+    loop {
+        if signals::stop_requested() {
+            break;
+        }
+        if Instant::now() >= next_scrape {
+            let began = Instant::now();
+            let mut snapshot = snapshot::collect(&paths)?;
+            let elapsed = began.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+            stats.set_scrape_ns(elapsed);
+            let now = snapshot::unix_nanos();
+            unknown_starts.rebase(&mut snapshot, now);
+            let body = otlp::metrics_json(&snapshot, now);
+            if print {
+                println!("{body}");
+            }
+            if endpoint.is_some() {
+                let dropped = ring.push(Batch {
+                    body,
+                    samples: snapshot.points.len() as u64,
+                });
+                if dropped > 0 {
+                    stats.add_dropped(dropped);
+                    eprintln!("zvm-agent: OTLP queue dropped {dropped} samples");
+                }
+                stats.set_depth(ring.len() as u64);
+            }
+            next_scrape = Instant::now() + pause;
         }
         if once || interval.is_none() {
+            if let Some(endpoint) = &endpoint {
+                flush(
+                    &mut ring,
+                    endpoint,
+                    &mut backoff,
+                    export.post_timeout,
+                    export.flush_timeout,
+                    &stats,
+                    true,
+                )?;
+            }
+            drop(health_server);
             return Ok(());
         }
-        let pause = interval.unwrap_or(Duration::from_secs(10));
-        let spent = began.elapsed();
-        if pause > spent {
-            thread::sleep(pause - spent);
+        if let Some(endpoint) = &endpoint {
+            if Instant::now() >= next_export {
+                let failed = send_ready(&mut ring, endpoint, export.post_timeout, &stats);
+                if failed {
+                    let delay = backoff.next();
+                    next_export = Instant::now() + delay;
+                    eprintln!("zvm-agent: OTLP export failed; retrying in {delay:?}");
+                } else if ring.is_empty() {
+                    backoff.reset();
+                    next_export = next_scrape;
+                } else {
+                    backoff.reset();
+                    next_export = Instant::now();
+                }
+            }
         }
+        let wake = if endpoint.is_some() {
+            next_scrape.min(next_export)
+        } else {
+            next_scrape
+        };
+        sleep_until(wake);
+    }
+    if let Some(endpoint) = &endpoint {
+        flush(
+            &mut ring,
+            endpoint,
+            &mut backoff,
+            export.post_timeout,
+            export.flush_timeout,
+            &stats,
+            false,
+        )?;
+    }
+    drop(health_server);
+    Ok(())
+}
+
+fn send_ready(ring: &mut Ring, endpoint: &str, post_timeout: Duration, stats: &Stats) -> bool {
+    let deadline = Instant::now() + post_timeout;
+    let progress = queue::export_queued(
+        ring,
+        |body| otlp::post_metrics(endpoint, body, post_timeout),
+        signals::stop_requested,
+        deadline,
+    );
+    stats.add_exported(progress.exported);
+    stats.add_dropped(progress.dropped);
+    stats.set_depth(ring.len() as u64);
+    progress.failed
+}
+
+fn flush(
+    ring: &mut Ring,
+    endpoint: &str,
+    backoff: &mut Backoff,
+    post_timeout: Duration,
+    flush_timeout: Duration,
+    stats: &Stats,
+    strict: bool,
+) -> Result<()> {
+    let deadline = Instant::now() + flush_timeout;
+    while !ring.is_empty() && Instant::now() < deadline {
+        let slice = post_timeout.min(deadline.saturating_duration_since(Instant::now()));
+        if slice.is_zero() {
+            break;
+        }
+        let progress = queue::export_queued(
+            ring,
+            |body| {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(Error::new("flush deadline reached"));
+                }
+                otlp::post_metrics(endpoint, body, post_timeout.min(remaining))
+            },
+            || false,
+            deadline,
+        );
+        stats.add_exported(progress.exported);
+        stats.add_dropped(progress.dropped);
+        stats.set_depth(ring.len() as u64);
+        if ring.is_empty() {
+            break;
+        }
+        if !progress.failed {
+            continue;
+        }
+        let delay = backoff
+            .next()
+            .min(deadline.saturating_duration_since(Instant::now()));
+        if delay.is_zero() {
+            break;
+        }
+        eprintln!("zvm-agent: OTLP export failed; retrying in {delay:?}");
+        thread::sleep(delay);
+    }
+    let leftover = ring.take_samples();
+    if leftover == 0 {
+        stats.set_depth(0);
+        return Ok(());
+    }
+    stats.add_dropped(leftover);
+    stats.set_depth(0);
+    let message = format!("OTLP export failed; {leftover} samples were not delivered");
+    if strict {
+        return Err(Error::new(message));
+    }
+    eprintln!("zvm-agent: {message}");
+    Ok(())
+}
+
+fn sleep_until(deadline: Instant) {
+    while !signals::stop_requested() && Instant::now() < deadline {
+        let slice = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(200));
+        if slice.is_zero() {
+            break;
+        }
+        thread::sleep(slice);
     }
 }
 
-fn need(args: &[String], index: &mut usize, flag: &str) -> zvm_agent::error::Result<String> {
+fn whole(text: &str, flag: &str) -> Result<u64> {
+    text.parse()
+        .map_err(|_| Error::new(format!("{flag} must be a whole number")))
+}
+
+fn need(args: &[String], index: &mut usize, flag: &str) -> Result<String> {
     *index += 1;
     args.get(*index)
         .cloned()
-        .ok_or_else(|| zvm_agent::error::Error::new(format!("{flag} needs a value")))
+        .ok_or_else(|| Error::new(format!("{flag} needs a value")))
 }
 
 fn print_contract() {
@@ -131,16 +347,23 @@ fn help() -> &'static str {
 zvm-agent reads this Linux guest and exports OTLP metrics.
 
   zvm-agent [--once] [--print] [--otlp-endpoint http://host:4318]
-            [--interval SECONDS] [--proc-root PATH] [--sysinfo PATH]
-            [--hypfs PATH] [--monitor-file PATH]
+            [--interval SECONDS] [--otlp-timeout SECONDS]
+            [--queue-size N] [--backoff-initial-ms N] [--backoff-max-ms N]
+            [--flush-timeout SECONDS] [--health-addr HOST:PORT]
+            [--proc-root PATH] [--sysinfo PATH] [--hypfs PATH]
+            [--monitor-file PATH] [--monitor-frames PATH]
             [--host-name NAME] [--system-name NAME] [--guest-name USERID]
   zvm-agent contract
 
 --proc-root defaults to /proc. Missing /proc/sysinfo and a missing hypfs
-file are skipped. --monitor-file is a fixture of 'USERID MICROSECONDS' lines,
-not a CP Monitor stream. --monreader is rejected.
+file are skipped. --monitor-file is a fixture of 'USERID MICROSECONDS' lines.
+--monitor-frames is a file of 24-byte synthetic monitor frames. Malformed
+frames are skipped. Neither input reads /dev/monreader. --monreader is rejected.
+
+OTLP batches sit in a bounded queue. A collector that is down is retried
+with exponential backoff. SIGTERM and SIGINT flush that queue before exit.
 
 zvm.linux.cpu.time is /proc/stat. zvm.linux.hypfs.guest.cpu.time is DIAG 2FC.
-zvm.monitor.guest.cpu.time is the fixture. zvm.guest.cpu.time stays in the
-Feilong exporter."
+zvm.monitor.guest.cpu.time is the fixture or the synthetic frames.
+zvm.guest.cpu.time stays in the Feilong exporter."
 }

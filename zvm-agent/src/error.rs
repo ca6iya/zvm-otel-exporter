@@ -7,13 +7,43 @@ use std::fmt;
 #[derive(Debug)]
 pub struct Error {
     message: String,
+    retryable: bool,
+    rejected: u64,
 }
 
 impl Error {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            retryable: true,
+            rejected: 0,
         }
+    }
+
+    /// The collector answered, and sending this batch again is not allowed.
+    pub fn terminal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+            rejected: 0,
+        }
+    }
+
+    /// HTTP 200 with `rejectedDataPoints`. Those points were not stored.
+    pub fn partial(rejected: u64) -> Self {
+        Self {
+            message: format!("OTLP export rejected {rejected} data points"),
+            retryable: false,
+            rejected,
+        }
+    }
+
+    pub fn retryable(&self) -> bool {
+        self.retryable
+    }
+
+    pub fn rejected(&self) -> u64 {
+        self.rejected
     }
 }
 
