@@ -648,6 +648,32 @@ pub fn encode_user(id: &str, depth: u32) -> Result<Vec<u8>> {
     Ok(encode_record(DOMAIN_USER, RECORD_USER_QUEUE, &payload))
 }
 
+/// Deterministic multi-domain capture. Seed 1 is the offline fixture used by
+/// `--generate-frames` and by the replay tests. The same numbers are produced
+/// by the Python generator.
+pub fn synthetic_capture(seed: u64) -> Vec<u8> {
+    let n = u32::try_from(seed.max(1).min(u64::from(u32::MAX))).unwrap_or(u32::MAX);
+    let cpus = u16::try_from(n.saturating_mul(2).min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
+    let mut out = Vec::new();
+    out.extend(encode_system(cpus, 250_000));
+    out.extend(encode_processor(
+        0,
+        500_000,
+        1_000_u32.saturating_add(n.saturating_mul(100)),
+    ));
+    out.extend(encode_processor(1, 125_000, 2_000));
+    out.extend(encode_storage(
+        u64::from(n).saturating_mul(4_096),
+        u64::from(n).saturating_mul(1_024),
+        n.saturating_mul(8),
+    ));
+    out.extend(encode_scheduler(1, 2, 3));
+    out.extend(encode_user("LINUX1", 4).expect("LINUX1 is a valid userid"));
+    out.extend(encode_dasd(0x0190, n.saturating_mul(10), 4_096));
+    out.extend(encode_frame("LINUX1", u64::from(n).saturating_mul(2_000_000)).expect("LINUX1"));
+    out
+}
+
 pub fn encode_dasd(device: u16, io_per_sec: u32, bytes_per_sec: u32) -> Vec<u8> {
     let mut payload = Vec::with_capacity(12);
     payload.extend_from_slice(&device.to_be_bytes());
@@ -697,6 +723,31 @@ mod tests {
     #[test]
     fn extra_fields_are_rejected() {
         assert!(parse_fixture("LINUX1 10 extra\n").is_err());
+    }
+
+    #[test]
+    fn seed_one_covers_every_domain() {
+        let parsed = parse_frames(&synthetic_capture(1));
+        assert_eq!(parsed.skipped, 0);
+        assert_eq!(parsed.systems[0].cpu_count, 2);
+        assert!((parsed.systems[0].utilization - 0.25).abs() < 1e-9);
+        assert_eq!(parsed.processors.len(), 2);
+        assert_eq!(parsed.processors[0].dispatch_us, 1_100);
+        assert_eq!(parsed.storage[0].allocated_pages, 4_096);
+        assert_eq!(parsed.schedulers[0].dispatch, 1);
+        assert_eq!(parsed.users[0].id, "LINUX1");
+        assert_eq!(parsed.users[0].depth, 4);
+        assert_eq!(parsed.dasd[0].device, 0x0190);
+        assert_eq!(parsed.dasd[0].io_per_sec, 10);
+        assert_eq!(parsed.guests[0].cpu_time_seconds, 2.0);
+        let mut raw = synthetic_capture(1);
+        let guest = encode_frame("LINUX1", 2_000_000).unwrap();
+        let at = raw.len() - guest.len();
+        raw.splice(at..at, [0xff, 0xfe]);
+        let recovered = parse_frames(&raw);
+        assert!(recovered.skipped >= 1);
+        assert_eq!(recovered.guests[0].cpu_time_seconds, 2.0);
+        assert_eq!(recovered.dasd[0].io_per_sec, 10);
     }
 
     #[test]

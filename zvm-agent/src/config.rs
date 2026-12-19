@@ -15,10 +15,11 @@ use std::time::Duration;
 use crate::error::{Error, Result};
 use crate::histogram::Temporality;
 use crate::monitor::DomainSet;
-use crate::otlp::check_endpoint;
+use crate::otlp::{self, check_endpoint, ExportTarget, Header};
 
 const CONFIG_CAP: usize = 64 * 1024;
 const MAX_INTERVAL_MS: u64 = 86_400_000;
+const MAX_TIMEOUT_MS: u64 = 3_600_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentSettings {
@@ -27,6 +28,22 @@ pub struct AgentSettings {
     pub flush_interval: Duration,
     pub temporality: Temporality,
     pub domains: DomainSet,
+    pub headers: Vec<Header>,
+    pub ca_file: Option<String>,
+    pub timeout: Duration,
+}
+
+impl AgentSettings {
+    /// Owned copy of the transport fields. A reload can replace `self` while
+    /// an export still uses the copy it took at the start of the POST.
+    pub fn export_target(&self) -> Option<ExportTarget> {
+        self.endpoint.clone().map(|endpoint| ExportTarget {
+            endpoint,
+            timeout: self.timeout,
+            headers: self.headers.clone(),
+            ca_file: self.ca_file.clone(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -43,6 +60,7 @@ pub fn load_file(path: &Path, current: &AgentSettings) -> Result<Overlay> {
 pub fn parse_overlay(current: &AgentSettings, text: &str) -> Result<Overlay> {
     let mut settings = current.clone();
     let mut flush_interval_set = false;
+    let mut replace_headers = false;
     for (line_no, raw) in text.lines().enumerate() {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -80,6 +98,39 @@ pub fn parse_overlay(current: &AgentSettings, text: &str) -> Result<Overlay> {
                 settings.domains = DomainSet::parse(value)
                     .map_err(|err| Error::new(format!("config line {}: {err}", line_no + 1)))?;
             }
+            "timeout_ms" => {
+                settings.timeout = parse_timeout(value, line_no)?;
+            }
+            "ca_file" => {
+                settings.ca_file = parse_ca(value, line_no)?;
+            }
+            "headers" => {
+                if !value.is_empty() {
+                    return Err(Error::new(format!(
+                        "config line {}: headers clears the list; set header.Name lines",
+                        line_no + 1
+                    )));
+                }
+                settings.headers.clear();
+                replace_headers = true;
+            }
+            key if key.starts_with("header.") => {
+                let header = Header::parse(&key["header.".len()..], value)
+                    .map_err(|err| Error::new(format!("config line {}: {err}", line_no + 1)))?;
+                if !replace_headers {
+                    settings.headers.clear();
+                    replace_headers = true;
+                }
+                if let Some(slot) = settings
+                    .headers
+                    .iter_mut()
+                    .find(|item| item.name.eq_ignore_ascii_case(&header.name))
+                {
+                    *slot = header;
+                } else {
+                    settings.headers.push(header);
+                }
+            }
             _ => {
                 return Err(Error::new(format!(
                     "config line {}: unknown key {key}",
@@ -108,6 +159,43 @@ fn parse_batch_size(value: &str, line_no: usize) -> Result<usize> {
         )));
     }
     Ok(parsed as usize)
+}
+
+fn parse_timeout(value: &str, line_no: usize) -> Result<Duration> {
+    let parsed: u64 = value.parse().map_err(|_| {
+        Error::new(format!(
+            "config line {}: timeout_ms must be a whole number",
+            line_no + 1
+        ))
+    })?;
+    if parsed == 0 || parsed > MAX_TIMEOUT_MS {
+        return Err(Error::new(format!(
+            "config line {}: timeout_ms must be from 1 to {MAX_TIMEOUT_MS}",
+            line_no + 1
+        )));
+    }
+    Ok(Duration::from_millis(parsed))
+}
+
+fn parse_ca(value: &str, line_no: usize) -> Result<Option<String>> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.len() > 4096 || value.chars().any(|ch| ch.is_control()) {
+        return Err(Error::new(format!(
+            "config line {}: ca_file is invalid",
+            line_no + 1
+        )));
+    }
+    if !Path::new(value).is_file() {
+        return Err(Error::new(format!(
+            "config line {}: CA bundle not found",
+            line_no + 1
+        )));
+    }
+    otlp::validate_ca_bundle(value)
+        .map_err(|err| Error::new(format!("config line {}: {err}", line_no + 1)))?;
+    Ok(Some(value.to_string()))
 }
 
 fn parse_interval(value: &str, line_no: usize) -> Result<Duration> {
@@ -158,6 +246,9 @@ mod tests {
             flush_interval: Duration::from_secs(10),
             temporality: Temporality::Cumulative,
             domains: DomainSet::all(),
+            headers: Vec::new(),
+            ca_file: None,
+            timeout: Duration::from_secs(10),
         }
     }
 
@@ -238,5 +329,42 @@ domains = system,processor
         );
         assert_eq!(overlay.settings.temporality, Temporality::Delta);
         assert_eq!(overlay.settings.batch_size, 8);
+        assert!(overlay.settings.headers.is_empty());
+        assert_eq!(overlay.settings.timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn reload_replaces_headers_and_timeout_without_touching_the_queue() {
+        let mut current = base();
+        current.headers = vec![crate::otlp::Header::parse("X-Scope", "before").unwrap()];
+        current.timeout = Duration::from_secs(10);
+        let mut ring = Ring::new(4);
+        ring.push(Batch {
+            body: "queued".to_string(),
+            samples: 3,
+        });
+        let before = ring.front().unwrap().body.clone();
+        let overlay = parse_overlay(
+            &current,
+            "\
+timeout_ms = 2500
+headers =
+header.Authorization = bearer-env:ZVM_AGENT_OTLP_TOKEN
+header.X-Scope = after
+",
+        )
+        .unwrap();
+        assert_eq!(overlay.settings.timeout, Duration::from_millis(2500));
+        assert_eq!(overlay.settings.headers.len(), 2);
+        assert_eq!(overlay.settings.headers[0].name, "Authorization");
+        assert_eq!(overlay.settings.headers[1].name, "X-Scope");
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.front().unwrap().body, before);
+        let kept = parse_overlay(&overlay.settings, "batch_size = 4\n").unwrap();
+        assert_eq!(kept.settings.headers.len(), 2);
+        assert_eq!(kept.settings.timeout, Duration::from_millis(2500));
+        let cleared = parse_overlay(&overlay.settings, "headers =\n").unwrap();
+        assert!(cleared.settings.headers.is_empty());
+        assert_eq!(ring.len(), 1);
     }
 }
