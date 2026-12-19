@@ -1,0 +1,431 @@
+# Copyright 2026 z/VM OTel Exporter contributors
+# SPDX-License-Identifier: Apache-2.0
+"""In-process OTLP receivers, token files, reload, and the metric catalog."""
+
+from __future__ import annotations
+
+import json
+import ssl
+import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import grpc
+import pytest
+from opentelemetry.proto.collector.metrics.v1 import (
+    metrics_service_pb2,
+    metrics_service_pb2_grpc,
+)
+
+from tests.monitor_codec import decode_frames, project
+from zvm_otel_exporter.app import ExporterApp
+from zvm_otel_exporter.cli import main
+from zvm_otel_exporter.config import OtlpConfig, resolve_headers
+from zvm_otel_exporter.models import Sample, Snapshot, cap_series
+from zvm_otel_exporter.monitor_frames import synthetic_capture
+from zvm_otel_exporter.otel import SnapshotStore, start_otel
+from zvm_otel_exporter.server import serve
+
+
+def test_dump_schema_and_validate_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["--dump-schema"]) == 0
+    catalog = json.loads(capsys.readouterr().out)
+    names = {item["name"] for item in catalog["metrics"]}
+    assert "zvm.guest.cpu.time" in names
+    assert "zvm.host.info" in names
+    token = tmp_path / "token"
+    token.write_text("unit-test-token\n", encoding="utf-8")
+    ca, _cert, _key = _write_certs(tmp_path)
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "\n".join(
+            [
+                "feilong:",
+                "  enabled: false",
+                "vmcp:",
+                "  enabled: true",
+                "exporters:",
+                "  prometheus: false",
+                "  otlp: true",
+                "otlp:",
+                "  endpoint: https://collector.example:4317",
+                "  protocol: grpc",
+                f"  ca_file: {ca}",
+                "  headers:",
+                f"    Authorization: bearer-file:{token}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert main(["--config", str(config), "--validate-config"]) == 0
+    assert "configuration ok" in capsys.readouterr().err
+    config.write_text(
+        "\n".join(
+            [
+                "feilong:",
+                "  enabled: false",
+                "vmcp:",
+                "  enabled: true",
+                "exporters:",
+                "  otlp: true",
+                "otlp:",
+                "  endpoint: https://collector.example:4317",
+                "  headers:",
+                f"    Authorization: bearer-file:{tmp_path / 'missing-token'}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert main(["--config", str(config), "--validate-config"]) == 2
+    err = capsys.readouterr().err
+    assert "bearer token file" in err
+    assert "unit-test-token" not in err
+
+
+def test_http_rereads_a_bearer_file(tmp_path: Path) -> None:
+    token = tmp_path / "token"
+    token.write_text("alpha-token\n", encoding="utf-8")
+    server = _Collector()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    config = OtlpConfig(
+        enabled=True,
+        endpoint=f"http://127.0.0.1:{port}/v1/metrics",
+        protocol="http",
+        headers={"Authorization": f"bearer-file:{token}"},
+        insecure=True,
+        timeout=5,
+    )
+    runtime = _runtime(config)
+    try:
+        assert runtime.force_flush()
+        token.write_text("beta-token\n", encoding="utf-8")
+        assert runtime.force_flush()
+    finally:
+        runtime.shutdown()
+        server.shutdown()
+        server.server_close()
+    assert server.authorizations[0] == "Bearer alpha-token"
+    assert server.authorizations[-1] == "Bearer beta-token"
+
+
+def test_https_replay_posts_every_domain(tmp_path: Path) -> None:
+    ca, cert, key = _write_certs(tmp_path)
+    token = tmp_path / "token"
+    token.write_text("unit-test-token\n", encoding="utf-8")
+    raw = synthetic_capture(1)
+    guest = raw[-24:]
+    parsed = decode_frames(raw[:-24] + b"\xff\xfe junk" + guest)
+    assert parsed.skipped >= 1
+    metrics = project(parsed)
+    assert metrics["zvm.monitor.guest.cpu.time{zvm.guest.id=LINUX1}"] == 2
+    body = json.dumps({"resourceMetrics": [{"scopeMetrics": [{"metrics": _metrics(metrics)}]}]})
+    headers = resolve_headers({"Authorization": f"bearer-file:{token}"})
+    server = _TlsCollector(cert, key)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        import http.client
+
+        context = ssl.create_default_context(cafile=str(ca))
+        conn = http.client.HTTPSConnection("localhost", port, timeout=5, context=context)
+        conn.request("POST", "/v1/metrics", body=body, headers=headers)
+        response = conn.getresponse()
+        assert response.status == 200
+        response.read()
+        conn.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert server.authorization == "Bearer unit-test-token"
+    posted = server.body.decode()
+    for name in (
+        "zvm.monitor.system.cpu.count",
+        "zvm.monitor.processor.utilization",
+        "zvm.monitor.paging.allocated",
+        "zvm.monitor.user.queue.depth",
+        "zvm.monitor.dasd.io",
+        "LINUX1",
+        "0190",
+    ):
+        assert name in posted
+
+
+def test_grpc_tls_lowercases_a_bearer_file(tmp_path: Path) -> None:
+    ca, cert, key = _write_certs(tmp_path)
+    token = tmp_path / "token"
+    token.write_text("unit-test-token\n", encoding="utf-8")
+
+    class _Servicer(metrics_service_pb2_grpc.MetricsServiceServicer):
+        def __init__(self) -> None:
+            self.metadata: dict[str, str] = {}
+
+        def Export(self, request, context):  # noqa: ANN001, N802
+            del request
+            self.metadata = {item.key: item.value for item in context.invocation_metadata()}
+            return metrics_service_pb2.ExportMetricsServiceResponse()
+
+    servicer = _Servicer()
+    server = grpc.server(
+        __import__("concurrent.futures", fromlist=["ThreadPoolExecutor"]).ThreadPoolExecutor(
+            max_workers=2
+        )
+    )
+    metrics_service_pb2_grpc.add_MetricsServiceServicer_to_server(servicer, server)
+    credentials = grpc.ssl_server_credentials([(key.read_bytes(), cert.read_bytes())])
+    port = server.add_secure_port("127.0.0.1:0", credentials)
+    server.start()
+    config = OtlpConfig(
+        enabled=True,
+        endpoint=f"https://localhost:{port}",
+        protocol="grpc",
+        headers={"X-Scope": "kept", "Authorization": f"bearer-file:{token}"},
+        insecure=False,
+        timeout=5,
+        ca_file=str(ca),
+    )
+    runtime = _runtime(config)
+    try:
+        assert runtime.force_flush()
+    finally:
+        runtime.shutdown()
+        server.stop(0)
+    assert servicer.metadata.get("authorization") == "Bearer unit-test-token"
+    assert servicer.metadata.get("x-scope") == "kept"
+    assert "Authorization" not in servicer.metadata
+
+
+def test_failed_reload_keeps_the_exporter(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    token = tmp_path / "token"
+    token.write_text("alpha-token\n", encoding="utf-8")
+    server = _Collector()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(_otlp_config(port, token), encoding="utf-8")
+    args = type("Args", (), {"config": str(config_path)})()
+    loaded = __import__("zvm_otel_exporter.config", fromlist=["load_config"]).load_config(
+        args, environ={}
+    )
+    app = ExporterApp(loaded, args)
+    app._otel = start_otel(loaded.otlp, app.store, export_interval_ms=3_600_000)
+    app.store.update(
+        Snapshot(samples=(Sample("zvm.exporter.up", 1.0, {}),), up=True, stale=False, scraped_at=1)
+    )
+    config_path.write_text(
+        "\n".join(
+            [
+                "feilong:",
+                "  enabled: false",
+                "vmcp:",
+                "  enabled: true",
+                "exporters:",
+                "  otlp: true",
+                "otlp:",
+                "  endpoint: http://127.0.0.1:9/v1/metrics",
+                "  protocol: http",
+                f"  ca_file: {tmp_path / 'missing-ca.pem'}",
+                "  headers:",
+                f"    Authorization: bearer-file:{tmp_path / 'missing-token'}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    try:
+        with caplog.at_level("ERROR"):
+            app.reload_config()
+        assert "config reload failed" in caplog.text
+        token.write_text("beta-token\n", encoding="utf-8")
+        assert app._otel.force_flush()
+    finally:
+        app.shutdown()
+        server.shutdown()
+        server.server_close()
+    assert server.authorizations[-1] == "Bearer beta-token"
+
+
+def test_openmetrics_and_the_series_cap() -> None:
+    samples = [Sample("zvm.host.info", 1.0, {"zvm.host.name": "LPAR"})]
+    samples.extend(
+        Sample("zvm.guest.cpu.time", float(index), {"zvm.guest.id": f"GUEST{index}"})
+        for index in range(6)
+    )
+    snapshot, omitted = cap_series(
+        Snapshot(samples=tuple(samples), up=True, stale=False, scraped_at=1),
+        3,
+    )
+    assert omitted == 4
+    assert len(snapshot.samples) == 3
+    assert snapshot.samples[0].name == "zvm.host.info"
+    store = SnapshotStore()
+    store.update(snapshot)
+    httpd = serve("127.0.0.1", 0, store, metrics_format="openmetrics")
+    try:
+        import urllib.request
+
+        port = httpd.server_address[1]
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=2) as response:
+            body = response.read().decode()
+            assert response.headers["Content-Type"].startswith("application/openmetrics-text")
+        assert body.rstrip().endswith("# EOF")
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=2) as response:
+            assert response.read() == b"ok\n"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def _runtime(config: OtlpConfig):
+    store = SnapshotStore()
+    store.update(
+        Snapshot(samples=(Sample("zvm.exporter.up", 1.0, {}),), up=True, stale=False, scraped_at=1)
+    )
+    return start_otel(config, store, export_interval_ms=3_600_000)
+
+
+def _otlp_config(port: int, token: Path) -> str:
+    return "\n".join(
+        [
+            "feilong:",
+            "  enabled: false",
+            "vmcp:",
+            "  enabled: true",
+            "exporters:",
+            "  prometheus: false",
+            "  otlp: true",
+            "otlp:",
+            f"  endpoint: http://127.0.0.1:{port}/v1/metrics",
+            "  protocol: http",
+            "  insecure: true",
+            "  timeout: 5",
+            "  headers:",
+            f"    Authorization: bearer-file:{token}",
+        ]
+    )
+
+
+def _metrics(metrics: dict[str, float]) -> list[dict[str, object]]:
+    rendered = []
+    for key, value in metrics.items():
+        if "{" in key:
+            name, rest = key.split("{", 1)
+            labels = []
+            for part in rest[:-1].split(","):
+                label, label_value = part.split("=", 1)
+                labels.append({"key": label, "value": {"stringValue": label_value}})
+        else:
+            name, labels = key, []
+        rendered.append(
+            {"name": name, "gauge": {"dataPoints": [{"asDouble": value, "attributes": labels}]}}
+        )
+    return rendered
+
+
+def _write_certs(directory: Path) -> tuple[Path, Path, Path]:
+    ca = directory / "ca.pem"
+    ca_key = directory / "ca.key"
+    cert = directory / "server.pem"
+    key = directory / "server.key"
+    csr = directory / "server.csr"
+    ext = directory / "server.ext"
+    ext.write_text(
+        "subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            str(ca_key),
+            "-out",
+            str(ca),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=test-ca",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            str(key),
+            "-out",
+            str(csr),
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "x509",
+            "-req",
+            "-in",
+            str(csr),
+            "-CA",
+            str(ca),
+            "-CAkey",
+            str(ca_key),
+            "-CAcreateserial",
+            "-out",
+            str(cert),
+            "-days",
+            "1",
+            "-extfile",
+            str(ext),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return ca, cert, key
+
+
+class _Collector(ThreadingHTTPServer):
+    def __init__(self) -> None:
+        self.authorizations: list[str] = []
+        self.authorization = ""
+        self.body = b""
+        super().__init__(("127.0.0.1", 0), _Handler)
+
+
+class _TlsCollector(_Collector):
+    def __init__(self, cert: Path, key: Path) -> None:
+        super().__init__()
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        self.socket = context.wrap_socket(self.socket, server_side=True)
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:  # noqa: N802
+        server: _Collector = self.server  # type: ignore[assignment]
+        length = int(self.headers.get("Content-Length") or 0)
+        server.body = self.rfile.read(length)
+        server.authorization = self.headers.get("Authorization") or ""
+        server.authorizations.append(server.authorization)
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        return

@@ -15,7 +15,7 @@ use std::time::Duration;
 use crate::error::{Error, Result};
 use crate::histogram::Temporality;
 use crate::monitor::DomainSet;
-use crate::otlp::{self, check_endpoint, ExportTarget, Header};
+use crate::otlp::{self, check_endpoint, ExportTarget, Header, Protocol};
 
 const CONFIG_CAP: usize = 64 * 1024;
 const MAX_INTERVAL_MS: u64 = 86_400_000;
@@ -31,6 +31,9 @@ pub struct AgentSettings {
     pub headers: Vec<Header>,
     pub ca_file: Option<String>,
     pub timeout: Duration,
+    pub protocol: Protocol,
+    pub max_series: usize,
+    pub metrics: bool,
 }
 
 impl AgentSettings {
@@ -42,6 +45,7 @@ impl AgentSettings {
             timeout: self.timeout,
             headers: self.headers.clone(),
             ca_file: self.ca_file.clone(),
+            protocol: self.protocol,
         })
     }
 }
@@ -104,6 +108,20 @@ pub fn parse_overlay(current: &AgentSettings, text: &str) -> Result<Overlay> {
             "ca_file" => {
                 settings.ca_file = parse_ca(value, line_no)?;
             }
+            "protocol" => {
+                settings.protocol = Protocol::parse(value).ok_or_else(|| {
+                    Error::new(format!(
+                        "config line {}: protocol must be http or grpc",
+                        line_no + 1
+                    ))
+                })?;
+            }
+            "max_series" => {
+                settings.max_series = parse_max_series(value, line_no)?;
+            }
+            "metrics" => {
+                settings.metrics = parse_bool(value, line_no)?;
+            }
             "headers" => {
                 if !value.is_empty() {
                     return Err(Error::new(format!(
@@ -116,6 +134,9 @@ pub fn parse_overlay(current: &AgentSettings, text: &str) -> Result<Overlay> {
             }
             key if key.starts_with("header.") => {
                 let header = Header::parse(&key["header.".len()..], value)
+                    .map_err(|err| Error::new(format!("config line {}: {err}", line_no + 1)))?;
+                header
+                    .validate_source()
                     .map_err(|err| Error::new(format!("config line {}: {err}", line_no + 1)))?;
                 if !replace_headers {
                     settings.headers.clear();
@@ -143,6 +164,33 @@ pub fn parse_overlay(current: &AgentSettings, text: &str) -> Result<Overlay> {
         settings,
         flush_interval_set,
     })
+}
+
+fn parse_max_series(value: &str, line_no: usize) -> Result<usize> {
+    let parsed: u64 = value.parse().map_err(|_| {
+        Error::new(format!(
+            "config line {}: max_series must be a whole number",
+            line_no + 1
+        ))
+    })?;
+    if !(1..=100_000).contains(&parsed) {
+        return Err(Error::new(format!(
+            "config line {}: max_series must be from 1 to 100000",
+            line_no + 1
+        )));
+    }
+    Ok(parsed as usize)
+}
+
+fn parse_bool(value: &str, line_no: usize) -> Result<bool> {
+    match value {
+        "true" | "on" | "1" => Ok(true),
+        "false" | "off" | "0" => Ok(false),
+        _ => Err(Error::new(format!(
+            "config line {}: metrics must be true or false",
+            line_no + 1
+        ))),
+    }
 }
 
 fn parse_batch_size(value: &str, line_no: usize) -> Result<usize> {
@@ -249,6 +297,9 @@ mod tests {
             headers: Vec::new(),
             ca_file: None,
             timeout: Duration::from_secs(10),
+            protocol: Protocol::Http,
+            max_series: 4096,
+            metrics: false,
         }
     }
 

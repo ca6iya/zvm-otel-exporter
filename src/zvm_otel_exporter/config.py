@@ -99,6 +99,7 @@ class IdentityConfig:
 class ServerConfig:
     listen: str = "0.0.0.0"
     port: int = 9110
+    metrics_format: str = "prometheus"
 
 
 @dataclass
@@ -167,6 +168,7 @@ class Config:
     identity: IdentityConfig = field(default_factory=IdentityConfig)
     events: EventsConfig = field(default_factory=EventsConfig)
     log_level: str = "INFO"
+    max_series: int = 4096
 
     def secrets(self) -> list[str]:
         values = [
@@ -252,6 +254,10 @@ def validate(config: Config) -> None:
         errors.append("vmcp host_name must be at most 64 characters")
     if not (1 <= config.server.port <= 65535):
         errors.append("listen port must be between 1 and 65535")
+    if config.server.metrics_format not in {"prometheus", "openmetrics"}:
+        errors.append("server.metrics_format must be prometheus or openmetrics")
+    if not 1 <= config.max_series <= 100_000:
+        errors.append("max_series must be from 1 to 100000")
     if not config.prometheus_enabled and not config.otlp.enabled:
         errors.append("enable the Prometheus endpoint, the OTLP exporter, or both")
     if config.otlp.enabled:
@@ -324,6 +330,7 @@ def _apply_file(config: Config, path: Path) -> Config:
             "identity",
             "events",
             "log_level",
+            "max_series",
         },
         "config",
     )
@@ -374,7 +381,7 @@ def _apply_file(config: Config, path: Path) -> Config:
     server = dict(config.server.__dict__)
     if "server" in loaded:
         raw = _mapping(loaded["server"], "server")
-        _reject_unknown(raw, {"listen", "port"}, "server")
+        _reject_unknown(raw, {"listen", "port", "metrics_format"}, "server")
         server.update({key: raw[key] for key in raw if raw[key] is not None})
     otlp = dict(config.otlp.__dict__)
     if "otlp" in loaded:
@@ -432,7 +439,14 @@ def _apply_file(config: Config, path: Path) -> Config:
     log_level = str(loaded.get("log_level", config.log_level))
     return Config(
         feilong=FeilongConfig(**_coerce_feilong(feilong)),
-        server=ServerConfig(listen=str(server["listen"]), port=int(server["port"])),
+        server=ServerConfig(
+            listen=str(server["listen"]),
+            port=int(server["port"]),
+            metrics_format=str(server.get("metrics_format") or "prometheus"),
+        ),
+        max_series=int(loaded["max_series"])
+        if loaded.get("max_series") is not None
+        else config.max_series,
         scrape_interval=float(scrape),
         prometheus_enabled=bool(prometheus_enabled),
         otlp=OtlpConfig(
@@ -606,6 +620,8 @@ def _apply_env(config: Config, env: Mapping[str, str]) -> Config:
         server_updates["listen"] = env["ZVM_EXPORTER_LISTEN"]
     if "ZVM_EXPORTER_PORT" in env:
         server_updates["port"] = int(env["ZVM_EXPORTER_PORT"])
+    if "ZVM_EXPORTER_METRICS_FORMAT" in env:
+        server_updates["metrics_format"] = env["ZVM_EXPORTER_METRICS_FORMAT"].strip().lower()
     if server_updates:
         server = replace(server, **server_updates)
 
@@ -658,6 +674,9 @@ def _apply_env(config: Config, env: Mapping[str, str]) -> Config:
     log_level = config.log_level
     if "ZVM_EXPORTER_LOG_LEVEL" in env:
         log_level = env["ZVM_EXPORTER_LOG_LEVEL"].upper()
+    max_series = config.max_series
+    if "ZVM_EXPORTER_MAX_SERIES" in env:
+        max_series = int(env["ZVM_EXPORTER_MAX_SERIES"])
     identity = config.identity
     identity_updates: dict[str, Any] = {}
     env_identity = {
@@ -713,6 +732,7 @@ def _apply_env(config: Config, env: Mapping[str, str]) -> Config:
         identity=identity,
         events=events,
         log_level=log_level,
+        max_series=max_series,
     )
 
 
@@ -744,6 +764,8 @@ def _apply_args(config: Config, args: Any) -> Config:
         server_updates["listen"] = args.listen
     if _present(args, "port"):
         server_updates["port"] = int(args.port)
+    if _present(args, "metrics_format"):
+        server_updates["metrics_format"] = str(args.metrics_format).lower()
     server = replace(config.server, **server_updates) if server_updates else config.server
 
     otlp_updates: dict[str, Any] = {}
@@ -797,6 +819,9 @@ def _apply_args(config: Config, args: Any) -> Config:
     events = config.events
     if getattr(args, "events", None) is not None:
         events = replace(events, enabled=bool(args.events))
+    max_series = config.max_series
+    if _present(args, "max_series"):
+        max_series = int(args.max_series)
     return Config(
         feilong=feilong,
         server=server,
@@ -808,6 +833,7 @@ def _apply_args(config: Config, args: Any) -> Config:
         identity=config.identity,
         events=events,
         log_level=log_level,
+        max_series=max_series,
     )
 
 
@@ -854,7 +880,10 @@ def resolve_headers(
     env = os.environ if environ is None else environ
     resolved: dict[str, str] = {}
     for name, value in headers.items():
-        if value.startswith("bearer-env:"):
+        if value.startswith("bearer-file:"):
+            token = _file_token(name, value.split(":", 1)[1])
+            resolved[name] = f"Bearer {token}"
+        elif value.startswith("bearer-env:"):
             token = _env_token(name, value.split(":", 1)[1], env)
             resolved[name] = f"Bearer {token}"
         elif value.startswith("env:"):
@@ -864,6 +893,37 @@ def resolve_headers(
         if _header_value_bad(resolved[name]):
             raise ConfigError(f"OTLP header {name} resolved to an invalid value")
     return resolved
+
+
+def _file_token(header: str, path: str) -> str:
+    errors = _bearer_file_errors(header, path)
+    if errors:
+        raise ConfigError(errors[0])
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise ConfigError(f"OTLP header {header} bearer token file could not be read") from None
+    token = text.strip()
+    if _header_value_bad(token):
+        raise ConfigError(f"OTLP header {header} bearer token file is invalid")
+    return token
+
+
+def _bearer_file_errors(header: str, path: str) -> list[str]:
+    if not path or len(path) > 4096 or any(char in path for char in "\r\n\0"):
+        return [f"OTLP header {header} bearer token path is invalid"]
+    bundle = Path(path)
+    if not bundle.is_file():
+        return [f"OTLP header {header} bearer token file was not found"]
+    try:
+        if bundle.stat().st_size > 4096:
+            return [f"OTLP header {header} bearer token file is invalid"]
+        text = bundle.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return [f"OTLP header {header} bearer token file could not be read"]
+    if _header_value_bad(text.strip()):
+        return [f"OTLP header {header} bearer token file is invalid"]
+    return []
 
 
 def _env_token(header: str, var: str, env: Mapping[str, str]) -> str:
@@ -884,7 +944,9 @@ def _header_errors(headers: Mapping[str, str]) -> list[str]:
             errors.append(f"OTLP header name is invalid: {name}")
             continue
         seen.add(folded)
-        if value.startswith("bearer-env:") or value.startswith("env:"):
+        if value.startswith("bearer-file:"):
+            errors.extend(_bearer_file_errors(name, value.split(":", 1)[1]))
+        elif value.startswith("bearer-env:") or value.startswith("env:"):
             var = value.split(":", 1)[1]
             if not _ENV_NAME.fullmatch(var):
                 errors.append(f"OTLP header {name} environment variable name is invalid")

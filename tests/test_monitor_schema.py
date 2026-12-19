@@ -53,7 +53,13 @@ def test_schema_covers_every_decoded_monitor_metric() -> None:
     schema = _schema()
     assert schema["magic"] == 0xA7
     assert schema["temporality"] == {"cumulative": 2, "delta": 1}
-    assert schema["decode"]["states"] == ["skipped", "truncated", "unknown", "disabled"]
+    assert schema["decode"]["states"] == [
+        "skipped",
+        "truncated",
+        "unknown",
+        "disabled",
+        "cardinality",
+    ]
     assert schema["decode"]["type"] == "gauge"
     names = _metric_names(schema)
     assert names == REQUIRED

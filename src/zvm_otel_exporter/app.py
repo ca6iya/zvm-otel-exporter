@@ -15,6 +15,7 @@ from zvm_otel_exporter.collector import Collector
 from zvm_otel_exporter.config import Config, load_config
 from zvm_otel_exporter.events import emit_log_records
 from zvm_otel_exporter.feilong import FeilongClient
+from zvm_otel_exporter.models import cap_series
 from zvm_otel_exporter.otel import SnapshotStore, _shutdown_quiet, start_logs, start_otel
 from zvm_otel_exporter.prometheus import render_prometheus
 from zvm_otel_exporter.server import ExporterHTTPServer, serve
@@ -60,7 +61,11 @@ class ExporterApp:
         self._publish()
         if self.config.prometheus_enabled:
             self.httpd = serve(
-                self.config.server.listen, self.config.server.port, self.store, self.stats
+                self.config.server.listen,
+                self.config.server.port,
+                self.store,
+                self.stats,
+                self.config.server.metrics_format,
             )
             log.info(
                 "Prometheus endpoint http://%s:%s/metrics",
@@ -169,6 +174,9 @@ class ExporterApp:
             snapshot = self.collector.collect()
         finally:
             self.stats.set_scrape_duration(time.perf_counter() - started)
+        snapshot, omitted = cap_series(snapshot, self.config.max_series)
+        if omitted:
+            self.stats.add_dropped(omitted)
         self.store.update(snapshot)
         if self._logs is not None and self.collector.events.records:
             emit_log_records(self._logs.logger, self.collector.events.records)

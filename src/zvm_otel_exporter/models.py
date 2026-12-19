@@ -44,6 +44,44 @@ class Snapshot:
         return Snapshot(samples=(), up=False, stale=False, scraped_at=0.0)
 
 
+_VARIABLE_LABELS = frozenset({"zvm.guest.id", "zvm.device.id", "zvm.volume.name"})
+
+
+def cap_series(snapshot: Snapshot, max_series: int) -> tuple[Snapshot, int]:
+    """Keep at most ``max_series`` samples.
+
+    Guest, device, and volume series are the ones that grow with user and DASD
+    ids. Those are dropped first. The return value is the capped snapshot and
+    how many samples were omitted.
+    """
+
+    samples = list(snapshot.samples)
+    if max_series < 1 or len(samples) <= max_series:
+        return snapshot, 0
+    steady: list[Sample] = []
+    variable: list[Sample] = []
+    for sample in samples:
+        if _VARIABLE_LABELS.intersection(sample.attributes):
+            variable.append(sample)
+        else:
+            steady.append(sample)
+    room = max(0, max_series - len(steady))
+    omitted = variable[room:]
+    kept = steady + variable[:room]
+    if len(kept) > max_series:
+        omitted.extend(kept[max_series:])
+        kept = kept[:max_series]
+    capped = Snapshot(
+        samples=tuple(kept),
+        up=snapshot.up,
+        stale=snapshot.stale,
+        scraped_at=snapshot.scraped_at,
+        vmcp_cached_at=snapshot.vmcp_cached_at,
+        clock=snapshot.clock,
+    )
+    return capped, len(omitted)
+
+
 def samples_for_export(snapshot: Snapshot) -> tuple[Sample, ...]:
     """Return samples with vmcp cache age evaluated at read time."""
 
