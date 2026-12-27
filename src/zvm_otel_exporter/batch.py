@@ -16,8 +16,8 @@ import logging
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, is_dataclass, replace
 from typing import Any
 
 from opentelemetry.sdk.metrics.export import MetricExporter, MetricExportResult
@@ -72,7 +72,7 @@ class Backoff:
     """Doubles after each failure and resets after a successful send."""
 
     def __init__(self, initial: float, maximum: float) -> None:
-        if initial <= 0 or maximum < initial:
+        if not (0 < initial < float("inf") and initial <= maximum < float("inf")):
             raise ValueError("backoff initial must be positive and not above the maximum")
         self.initial = initial
         self.maximum = maximum
@@ -125,7 +125,12 @@ class RetryQueue:
     def push(self, payload: object, samples: int) -> int:
         """Queue one batch. Return how many samples were dropped to make room."""
 
+        if samples <= 0:
+            return 0
         with self._cv:
+            if self._closed:
+                self._stats.add_dropped(samples)
+                return samples
             dropped = self._make_room()
             if len(self._queue) >= self._capacity:
                 self._stats.add_dropped(samples)
@@ -270,6 +275,85 @@ def count_samples(metrics_data: object) -> int:
     return total
 
 
+def _snapshot_metrics_data(metrics_data: object) -> object:
+    if not is_dataclass(metrics_data) or not hasattr(metrics_data, "resource_metrics"):
+        return copy.deepcopy(metrics_data)
+    return replace(
+        metrics_data,
+        resource_metrics=tuple(
+            _snapshot_resource_metrics(rm)
+            for rm in getattr(metrics_data, "resource_metrics", ()) or ()
+        ),
+    )
+
+
+def _snapshot_resource_metrics(resource_metrics: object) -> object:
+    if not is_dataclass(resource_metrics):
+        return copy.deepcopy(resource_metrics)
+    return replace(
+        resource_metrics,
+        scope_metrics=tuple(
+            _snapshot_scope_metrics(sm)
+            for sm in getattr(resource_metrics, "scope_metrics", ()) or ()
+        ),
+    )
+
+
+def _snapshot_scope_metrics(scope_metrics: object) -> object:
+    if not is_dataclass(scope_metrics):
+        return copy.deepcopy(scope_metrics)
+    return replace(
+        scope_metrics,
+        metrics=tuple(
+            _snapshot_metric(metric) for metric in getattr(scope_metrics, "metrics", ()) or ()
+        ),
+    )
+
+
+def _snapshot_metric(metric: object) -> object:
+    if not is_dataclass(metric):
+        return copy.deepcopy(metric)
+    return replace(metric, data=_snapshot_data(getattr(metric, "data", None)))
+
+
+def _snapshot_data(data: object) -> object:
+    if data is None or not is_dataclass(data) or not hasattr(data, "data_points"):
+        return copy.deepcopy(data)
+    return replace(
+        data,
+        data_points=tuple(
+            _snapshot_point(point) for point in getattr(data, "data_points", ()) or ()
+        ),
+    )
+
+
+def _snapshot_point(point: object) -> object:
+    if not is_dataclass(point):
+        return copy.deepcopy(point)
+    updates: dict[str, object] = {}
+    attrs = getattr(point, "attributes", None)
+    if isinstance(attrs, Mapping):
+        updates["attributes"] = {
+            key: tuple(value) if isinstance(value, list) else value for key, value in attrs.items()
+        }
+    bucket_counts = getattr(point, "bucket_counts", None)
+    if bucket_counts is not None:
+        updates["bucket_counts"] = tuple(bucket_counts)
+    explicit_bounds = getattr(point, "explicit_bounds", None)
+    if explicit_bounds is not None:
+        updates["explicit_bounds"] = tuple(explicit_bounds)
+    exemplars = getattr(point, "exemplars", None)
+    if exemplars is not None:
+        updates["exemplars"] = tuple(exemplars)
+    pos = getattr(point, "positive", None)
+    if is_dataclass(pos):
+        updates["positive"] = replace(pos, bucket_counts=tuple(getattr(pos, "bucket_counts", ())))
+    neg = getattr(point, "negative", None)
+    if is_dataclass(neg):
+        updates["negative"] = replace(neg, bucket_counts=tuple(getattr(neg, "bucket_counts", ())))
+    return replace(point, **updates)
+
+
 class QueuedMetricExporter(MetricExporter):
     """MetricExporter that accepts batches into a :class:`RetryQueue`."""
 
@@ -306,7 +390,9 @@ class QueuedMetricExporter(MetricExporter):
     ) -> MetricExportResult:
         del timeout_millis, kwargs
         samples = count_samples(metrics_data)
-        dropped = self._queue.push(copy.deepcopy(metrics_data), samples)
+        if samples <= 0:
+            return MetricExportResult.SUCCESS
+        dropped = self._queue.push(_snapshot_metrics_data(metrics_data), samples)
         if dropped:
             log.warning("OTLP queue dropped %s samples", dropped)
         return MetricExportResult.SUCCESS
