@@ -186,6 +186,8 @@ fn run(args: Vec<String>) -> Result<()> {
                 &mut live,
                 &mut pause,
                 &mut next_scrape,
+                &mut next_export,
+                &mut backoff,
                 &mut paths,
                 &mut ring,
                 &mut unknown_starts,
@@ -377,11 +379,14 @@ fn flush(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reload_config(
     config_path: Option<&str>,
     live: &mut AgentSettings,
     pause: &mut Duration,
     next_scrape: &mut Instant,
+    next_export: &mut Instant,
+    backoff: &mut Backoff,
     paths: &mut Paths,
     ring: &mut Ring,
     unknown_starts: &mut snapshot::UnknownStarts,
@@ -402,6 +407,10 @@ fn reload_config(
             }
             if overlay.settings.flush_interval != live.flush_interval {
                 *next_scrape = Instant::now() + overlay.settings.flush_interval;
+            }
+            if overlay.settings.endpoint != live.endpoint {
+                backoff.reset();
+                *next_export = Instant::now();
             }
             ring.set_capacity(overlay.settings.batch_size);
             *live = overlay.settings;

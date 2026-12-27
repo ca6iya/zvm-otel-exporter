@@ -631,14 +631,16 @@ impl UnknownStarts {
             let cumulative = point.value;
             let start = point.start_unix_nano;
             if let Some(prev) = self.delta_prev.get(&key).copied() {
-                if prev.start == start {
+                if prev.start == start && cumulative + 1e-9 >= prev.cumulative {
                     point.value = (cumulative - prev.cumulative).max(0.0);
                     point.start_unix_nano = prev.exported_at;
                 } else {
                     point.value = 0.0;
+                    point.start_unix_nano = now_ns;
                 }
             } else {
                 point.value = 0.0;
+                point.start_unix_nano = now_ns;
             }
             self.delta_prev.insert(
                 key,
@@ -1019,6 +1021,34 @@ mod tests {
         starts.apply(&mut reset, 400, Temporality::Delta);
         assert_eq!(reset.points[0].value, 0.0);
         assert_eq!(reset.points[0].start_unix_nano, 400);
+
+        starts.reset_delta();
+        let mut after_reload = sample_counter(4.0);
+        starts.apply(&mut after_reload, 500, Temporality::Delta);
+        assert_eq!(after_reload.points[0].value, 0.0);
+        assert_eq!(after_reload.points[0].start_unix_nano, 500);
+        let mut next_after_reload = sample_counter(6.5);
+        starts.apply(&mut next_after_reload, 600, Temporality::Delta);
+        assert_eq!(next_after_reload.points[0].value, 2.5);
+        assert_eq!(next_after_reload.points[0].start_unix_nano, 500);
+
+        let mut boot_counter = Snapshot {
+            resource: Vec::new(),
+            points: vec![Point {
+                name: LINUX_CPU_TIME,
+                description: "cpu",
+                unit: "s",
+                kind: Kind::Counter,
+                attributes: vec![("cpu.state".to_string(), "user".to_string())],
+                value: 10.0,
+                start_unix_nano: 1_700_000_000_000_000_000,
+            }],
+            histograms: Vec::new(),
+            dispatch_seconds: Vec::new(),
+        };
+        starts.apply(&mut boot_counter, 700, Temporality::Delta);
+        assert_eq!(boot_counter.points[0].value, 0.0);
+        assert_eq!(boot_counter.points[0].start_unix_nano, 700);
     }
 
     #[test]
