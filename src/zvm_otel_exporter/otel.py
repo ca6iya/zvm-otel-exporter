@@ -366,6 +366,17 @@ def _refresh_headers(exporter: object, config: OtlpConfig) -> None:
         preserved.update(headers)
         client._headers = preserved  # type: ignore[union-attr]
         return
+    session = getattr(exporter, "_session", None)
+    session_headers = getattr(session, "headers", None)
+    if session_headers is not None and hasattr(session_headers, "items"):
+        preserved = {
+            key: value
+            for key, value in session_headers.items()
+            if str(key).lower() in {"content-type", "user-agent", "content-encoding"}
+        }
+        session_headers.clear()
+        session_headers.update(preserved)
+        session_headers.update(headers)
     current = getattr(exporter, "_headers", None)
     if isinstance(current, tuple):
         exporter._headers = tuple(headers.items())  # type: ignore[attr-defined]

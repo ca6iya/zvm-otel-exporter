@@ -74,6 +74,25 @@ def test_bearer_token_is_read_from_the_environment(monkeypatch, tmp_path: Path) 
     build_metric_exporter(config.otlp)
 
 
+def test_resolve_headers_rejects_whitespace_only_and_control_env_values() -> None:
+    with pytest.raises(ConfigError):
+        resolve_headers(
+            {"Authorization": "bearer-env:ZVM_EXPORTER_OTLP_BEARER"},
+            {"ZVM_EXPORTER_OTLP_BEARER": "   "},
+        )
+    with pytest.raises(ConfigError):
+        resolve_headers(
+            {"X-Api-Key": "env:ZVM_EXPORTER_OTLP_BEARER"},
+            {"ZVM_EXPORTER_OTLP_BEARER": " \t "},
+        )
+    with pytest.raises(ConfigError) as exc_info:
+        resolve_headers(
+            {"Authorization": "bearer-env:ZVM_EXPORTER_OTLP_BEARER"},
+            {"ZVM_EXPORTER_OTLP_BEARER": "leaked-secret\r\nInjected: 1"},
+        )
+    assert "leaked-secret" not in str(exc_info.value)
+
+
 def test_a_non_pem_ca_bundle_is_rejected(tmp_path: Path) -> None:
     ca = tmp_path / "ca.pem"
     ca.write_text("not a certificate\n", encoding="utf-8")

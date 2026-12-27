@@ -104,7 +104,7 @@ fn check_env_name(name: &str) -> Result<()> {
 }
 
 fn value_bytes_ok(value: &str) -> bool {
-    !value.is_empty()
+    !value.trim().is_empty()
         && value.len() <= 4096
         && !value
             .bytes()
@@ -113,7 +113,7 @@ fn value_bytes_ok(value: &str) -> bool {
 
 fn env_value(name: &str) -> Result<String> {
     match std::env::var(name) {
-        Ok(value) if !value.is_empty() => Ok(value),
+        Ok(value) if !value.trim().is_empty() => Ok(value.trim().to_string()),
         _ => Err(Error::new(format!(
             "OTLP header requires {name} in the environment"
         ))),
@@ -273,6 +273,11 @@ pub fn validate_ca_bundle(path: &str) -> Result<()> {
     if certs.is_empty() {
         return Err(Error::new(format!("CA bundle {path} is not valid PEM")));
     }
+    if certs.len() > 64 {
+        return Err(Error::new(format!(
+            "CA bundle {path} has too many certificates"
+        )));
+    }
     for cert in certs {
         native_tls::Certificate::from_pem(cert.as_bytes())
             .map_err(|_| Error::new(format!("CA bundle {path} is not valid PEM")))?;
@@ -296,9 +301,14 @@ fn accept_response(response: &[u8]) -> Result<()> {
     let truncated = response.len() == RESPONSE_CAP as usize;
     let response = String::from_utf8_lossy(response);
     let status = response.split_whitespace().nth(1).unwrap_or("0");
-    if !status.starts_with('2') {
+    let code = if status.len() == 3 && status.bytes().all(|b| b.is_ascii_digit()) {
+        status.parse::<u16>().unwrap_or(0)
+    } else {
+        0
+    };
+    if !(200..300).contains(&code) {
         let message = format!("OTLP export returned HTTP {status}");
-        if status == "429" || status.starts_with('5') || status == "0" {
+        if code == 429 || (500..600).contains(&code) || code == 0 {
             return Err(Error::new(message));
         }
         return Err(Error::terminal(message));
@@ -311,11 +321,14 @@ fn accept_response(response: &[u8]) -> Result<()> {
 }
 
 fn request_bytes(url: &HttpUrl, body: &str, headers: &[(String, String)]) -> Vec<u8> {
+    let host_header = if url.host.contains(':') {
+        format!("[{}]:{}", url.host, url.port)
+    } else {
+        format!("{}:{}", url.host, url.port)
+    };
     let mut head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n",
         path = url.path,
-        host = url.host,
-        port = url.port,
         len = body.len(),
     );
     for (name, value) in headers {
@@ -499,7 +512,30 @@ fn parse_http(endpoint: &str) -> Result<HttpUrl> {
     } else {
         format!("/{path}")
     };
-    let (host, port) = if let Some((host, port)) = authority.rsplit_once(':') {
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((inside, after)) = rest.split_once(']') else {
+            return Err(Error::new("OTLP endpoint has an unclosed IPv6 literal"));
+        };
+        if inside.is_empty() || !inside.contains(':') {
+            return Err(Error::new("OTLP endpoint is missing a host"));
+        }
+        let port = if after.is_empty() {
+            if https {
+                443
+            } else {
+                4318
+            }
+        } else if let Some(port) = after.strip_prefix(':') {
+            port.parse()
+                .map_err(|_| Error::new("OTLP port is not a number"))?
+        } else {
+            return Err(Error::new("OTLP port is not a number"));
+        };
+        (inside.to_string(), port)
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return Err(Error::new("OTLP IPv6 host must be in brackets"));
+        }
         let port: u16 = port
             .parse()
             .map_err(|_| Error::new("OTLP port is not a number"))?;
@@ -935,6 +971,92 @@ mod tests {
         );
         assert!(wrong.is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ca_bundle_with_more_than_64_certificates_is_rejected_at_validation() {
+        let dir = std::env::temp_dir().join(format!(
+            "zvm-agent-ca-65-{}-{}",
+            std::process::id(),
+            port_salt()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                key.to_str().unwrap(),
+                "-out",
+                cert.to_str().unwrap(),
+                "-days",
+                "1",
+                "-nodes",
+                "-subj",
+                "/CN=localhost",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let pem = std::fs::read_to_string(&cert).unwrap();
+        let sixty_five = dir.join("sixty-five.pem");
+        std::fs::write(&sixty_five, pem.repeat(65)).unwrap();
+        let err = validate_ca_bundle(sixty_five.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("too many certificates"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bracketed_ipv6_endpoints_and_blank_env_tokens_are_handled() {
+        let http = parse_http("http://[::1]:4318/v1/metrics").unwrap();
+        assert_eq!(http.host, "::1");
+        assert_eq!(http.port, 4318);
+        let req = String::from_utf8(request_bytes(&http, "{}", &[])).unwrap();
+        assert!(req.contains("Host: [::1]:4318\r\n"), "{req}");
+
+        let https = parse_http("https://[::1]/v1/metrics").unwrap();
+        assert_eq!(https.host, "::1");
+        assert_eq!(https.port, 443);
+        let req_https = String::from_utf8(request_bytes(&https, "{}", &[])).unwrap();
+        assert!(req_https.contains("Host: [::1]:443\r\n"), "{req_https}");
+
+        std::env::set_var("ZVM_AGENT_BLANK_TOKEN", "   ");
+        let header = Header::parse("Authorization", "bearer-env:ZVM_AGENT_BLANK_TOKEN").unwrap();
+        assert!(header.resolve().is_err());
+        std::env::remove_var("ZVM_AGENT_BLANK_TOKEN");
+    }
+
+    #[test]
+    fn tls_handshake_stall_honors_export_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let Ok((_tcp, _)) = listener.accept() else {
+                return;
+            };
+            thread::sleep(Duration::from_millis(1500));
+        });
+        let started = Instant::now();
+        let err = post_export(
+            &ExportTarget {
+                endpoint: format!("https://127.0.0.1:{port}/v1/metrics"),
+                timeout: Duration::from_millis(200),
+                headers: Vec::new(),
+                ca_file: None,
+            },
+            "{}",
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "TLS handshake ignored deadline: {elapsed:?} ({err})"
+        );
+        let _ = handle.join();
     }
 
     fn port_salt() -> u16 {

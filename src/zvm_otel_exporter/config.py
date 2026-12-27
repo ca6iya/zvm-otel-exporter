@@ -869,7 +869,7 @@ def resolve_headers(
 def _env_token(header: str, var: str, env: Mapping[str, str]) -> str:
     if not _ENV_NAME.fullmatch(var):
         raise ConfigError(f"OTLP header {header} environment variable name is invalid")
-    token = env.get(var, "")
+    token = env.get(var, "").strip()
     if not token:
         raise ConfigError(f"OTLP header {header} requires {var} in the environment")
     return token
@@ -900,7 +900,7 @@ def _header_name_bad(name: str) -> bool:
 
 
 def _header_value_bad(value: str) -> bool:
-    return not value or len(value) > 4096 or any(char in value for char in "\r\n\0")
+    return not value.strip() or len(value) > 4096 or any(char in value for char in "\r\n\0")
 
 
 def parse_headers(raw: str) -> dict[str, str]:
