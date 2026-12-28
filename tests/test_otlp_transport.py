@@ -1,11 +1,15 @@
 # Copyright 2026 z/VM OTel Exporter contributors
 # SPDX-License-Identifier: Apache-2.0
-"""OTLP headers, CA bundles, timeouts, and a reload that waits for the POST."""
+"""OTLP headers, CA bundles, timeouts, and a reload that waits for the POST.
+
+Every token and key in this file is a fixture value, not a real credential.
+"""
 
 from __future__ import annotations
 
 import subprocess
 import threading
+import time
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -634,6 +638,244 @@ def test_a_replaced_ca_file_has_no_effect_before_a_reload(tmp_path: Path) -> Non
     assert seen == ["tls"]
 
 
+@pytest.mark.parametrize("signal", ["METRICS", "LOGS"])
+def test_a_credential_provider_keeps_its_own_authentication(monkeypatch, signal: str) -> None:
+    import requests
+    from opentelemetry.exporter.otlp.proto.http import _common as http_common
+
+    from zvm_otel_exporter.transport import exporter_session
+
+    seen: list[tuple[str | None, str | None]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            seen.append((self.headers.get("Authorization"), self.headers.get("X-Site")))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, _fmt: str, *_args) -> None:
+            return
+
+    class Entry:
+        def load(self):  # noqa: ANN201
+            return lambda: provider
+
+    def sign(request):  # noqa: ANN001
+        request.headers["Authorization"] = "Provider"
+        return request
+
+    provider = requests.Session()
+    provider.auth = sign
+    defaults = dict(provider.headers)
+    monkeypatch.delenv("OTEL_PYTHON_EXPORTER_OTLP_HTTP_CREDENTIAL_PROVIDER", raising=False)
+    monkeypatch.setenv(f"OTEL_PYTHON_EXPORTER_OTLP_HTTP_{signal}_CREDENTIAL_PROVIDER", "corp")
+    monkeypatch.setattr(http_common, "entry_points", lambda **_kwargs: [Entry()])
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    site = {"Authorization": "Configured", "X-Site": "a"}
+    session = exporter_session(signal, lambda: dict(site))
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        session.post(url, data=b"")
+        site["X-Site"] = "b"
+        session.post(url, data=b"")
+    finally:
+        session.close()
+        server.shutdown()
+        server.server_close()
+    assert seen == [("Provider", "a"), ("Provider", "b")]
+    assert provider.auth is sign
+    assert dict(provider.headers) == defaults
+
+
+def _http_server(answer):  # noqa: ANN001, ANN202
+    """``answer`` gets the request headers and returns status, headers, body."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            status, headers, body = answer(self.headers)
+            self.send_response(status)
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _fmt: str, *_args) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+@pytest.mark.parametrize("signal", ["METRICS", "LOGS"])
+@pytest.mark.parametrize("same_origin", [True, False])
+def test_a_redirect_is_refused_and_not_followed(signal: str, same_origin: bool) -> None:
+    import requests
+
+    from zvm_otel_exporter.transport import exporter_session
+
+    seen: list[str] = []
+
+    def target(headers):  # noqa: ANN001, ANN202
+        seen.append("target " + headers.get("X-Fixture-Key", ""))
+        return 200, {}, b""
+
+    other, other_url = _http_server(target)
+
+    def redirect(_headers):  # noqa: ANN001, ANN202
+        seen.append("collector")
+        return 307, {"Location": "/again" if same_origin else other_url}, b""
+
+    server, url = _http_server(redirect)
+    session = exporter_session(signal, lambda: {"X-Fixture-Key": "fixture"})
+    try:
+        with pytest.raises(requests.TooManyRedirects, match="HTTP 307"):
+            session.post(url, data=b"")
+    finally:
+        session.close()
+        for item in (server, other):
+            item.shutdown()
+            item.server_close()
+    assert seen == ["collector"]
+
+
+def _one_sample_store() -> SnapshotStore:
+    store = SnapshotStore()
+    sample = Sample("zvm.exporter.up", 1.0, {})
+    store.update(Snapshot(samples=(sample,), up=True, stale=False, scraped_at=1))
+    return store
+
+
+def test_a_redirected_batch_is_dropped_not_reported_as_sent() -> None:
+    from zvm_otel_exporter.batch import ExporterStats
+
+    calls: list[int] = []
+
+    def redirect(_headers):  # noqa: ANN001, ANN202
+        calls.append(1)
+        return 307, {"Location": "/again"}, b""
+
+    server, url = _http_server(redirect)
+    stats = ExporterStats()
+    config = OtlpConfig(enabled=True, protocol="http", endpoint=url, timeout=5)
+    runtime = start_otel(config, _one_sample_store(), 3_600_000, stats=stats)
+    try:
+        runtime.force_flush()
+    finally:
+        runtime.shutdown()
+        server.shutdown()
+        server.server_close()
+    assert stats.samples_exported == 0
+    assert stats.samples_dropped >= 1
+
+
+def test_an_error_body_is_not_logged(caplog) -> None:
+    from opentelemetry.sdk.metrics.export import MetricExportResult, MetricsData
+
+    from zvm_otel_exporter.otel import LiveOtlpExporter
+
+    server, url = _http_server(lambda headers: (400, {}, headers.get("X-Fixture-Key", "").encode()))
+    exporter = LiveOtlpExporter(
+        OtlpConfig(
+            enabled=True, protocol="http", endpoint=url, headers={"X-Fixture-Key": "echoed-value"}
+        )
+    )
+    try:
+        result = exporter.export(MetricsData(resource_metrics=[]))
+    finally:
+        exporter.shutdown()
+        server.shutdown()
+        server.server_close()
+    assert result is MetricExportResult.FAILURE
+    assert "400" in caplog.text
+    assert "echoed-value" not in caplog.text
+
+
+def test_the_callers_shorter_timeout_ends_the_sdk_retries() -> None:
+    from opentelemetry.sdk.metrics.export import MetricExportResult, MetricsData
+
+    from zvm_otel_exporter.otel import LiveOtlpExporter
+
+    server, url = _http_server(lambda _headers: (503, {}, b""))
+    exporter = LiveOtlpExporter(OtlpConfig(enabled=True, protocol="http", endpoint=url, timeout=10))
+    began = time.monotonic()
+    try:
+        result = exporter.export(MetricsData(resource_metrics=[]), timeout_millis=300)
+        took = time.monotonic() - began
+    finally:
+        exporter.shutdown()
+        server.shutdown()
+        server.server_close()
+    assert result is MetricExportResult.FAILURE
+    # The first SDK pause is at least 0.8 s.
+    assert took < 0.7
+
+
+@pytest.mark.parametrize("signal", ["metrics", "logs"])
+def test_a_grpc_retry_sends_the_current_token(monkeypatch, signal: str) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    import grpc
+    from opentelemetry.sdk.metrics.export import MetricsData
+
+    from zvm_otel_exporter.otel import LiveLogExporter, LiveOtlpExporter
+
+    seen: list[str | None] = []
+
+    def export(_request, context):  # noqa: ANN001, ANN202
+        seen.append(dict(context.invocation_metadata()).get("authorization"))
+        monkeypatch.setenv("TOK", "new")
+        if len(seen) == 1:
+            context.abort(grpc.StatusCode.UNAVAILABLE, "")
+        return b""
+
+    class Any_(grpc.GenericRpcHandler):
+        def service(self, _details):  # noqa: ANN001, ANN202
+            return grpc.unary_unary_rpc_method_handler(export)
+
+    server = grpc.server(ThreadPoolExecutor(max_workers=2))
+    server.add_generic_rpc_handlers((Any_(),))
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    monkeypatch.setenv("TOK", "old")
+    config = OtlpConfig(
+        enabled=True,
+        protocol="grpc",
+        endpoint=f"http://127.0.0.1:{port}",
+        headers={"Authorization": "bearer-env:TOK"},
+        insecure=True,
+        timeout=8,
+    )
+    metrics = signal == "metrics"
+    exporter = LiveOtlpExporter(config) if metrics else LiveLogExporter(config)
+    try:
+        result = exporter.export(MetricsData(resource_metrics=[]) if metrics else [])
+    finally:
+        exporter.shutdown()
+        server.stop(0)
+    assert result.name == "SUCCESS"
+    assert seen == ["Bearer old", "Bearer new"]
+
+
+@pytest.mark.parametrize("name", ["LiveOtlpExporter", "LiveLogExporter"])
+def test_shutdown_does_not_wait_for_a_stuck_export(name: str) -> None:
+    from zvm_otel_exporter import otel
+
+    exporter = getattr(otel, name)(
+        OtlpConfig(enabled=True, protocol="http", endpoint="http://127.0.0.1:9")
+    )
+    exporter._lock.acquire()  # an export that does not return
+    began = time.monotonic()
+    exporter.shutdown(timeout_millis=100)
+    assert time.monotonic() - began < 1
+    exporter._lock.release()
+
+
 def test_an_http_retry_sends_the_current_token(monkeypatch) -> None:
     from opentelemetry.sdk.metrics.export import MetricExportResult, MetricsData
 
@@ -689,7 +931,7 @@ def test_a_ca_path_that_is_too_long_is_a_config_error() -> None:
     assert errors == [f"OTLP CA file not found: {path}"]
 
 
-def test_reload_keeps_the_collector_address(tmp_path: Path, caplog) -> None:
+def test_reload_refuses_a_new_collector_address(tmp_path: Path, caplog) -> None:
     ca = tmp_path / "ca.pem"
     _write_ca(ca)
     path = tmp_path / "exporter.yaml"
@@ -699,15 +941,17 @@ def test_reload_keeps_the_collector_address(tmp_path: Path, caplog) -> None:
     app = ExporterApp(config, args)
     app._otel = start_otel(config.otlp, app.store, export_interval_ms=3_600_000)
     edited = _otlp_yaml(ca).replace("https://localhost:4317", "http://elsewhere.example:4318")
-    path.write_text(edited.replace("timeout: 1", "timeout: 3"), encoding="utf-8")
+    edited = edited.replace("timeout: 1", "timeout: 3\n  headers:\n    X-New: token")
+    path.write_text(edited, encoding="utf-8")
     try:
         with caplog.at_level("WARNING", logger="zvm_otel_exporter.app"):
             app.reload_config()
         live = app._otel.live._config
     finally:
         app._otel.shutdown()
-    assert (live.endpoint, live.timeout) == ("https://localhost:4317", 3)
-    assert "restart to apply the new OTLP endpoint" in caplog.text
+    assert (live.endpoint, live.timeout) == ("https://localhost:4317", 1)
+    assert "X-New" not in live.headers
+    assert "reload refused; restart to apply the new OTLP endpoint" in caplog.text
     assert "elsewhere" not in caplog.text
 
 

@@ -90,7 +90,9 @@ class ExporterApp:
         """Re-read OTLP headers, timeout, and CA without touching the queue.
 
         The collector address and its transport stay as they were at startup,
-        so queued batches and tokens never move to another host on SIGHUP.
+        so queued batches and tokens never move to another host on SIGHUP. A
+        file that changes them is refused as a whole, because its new headers
+        may hold a token for the new collector only.
         """
 
         path = self._config_path()
@@ -108,6 +110,11 @@ class ExporterApp:
             started = self.config.otlp
             fixed = {name: getattr(started, name) for name in _RESTART_ONLY}
             changed = [name for name in _RESTART_ONLY if getattr(loaded, name) != fixed[name]]
+            if changed and active:
+                log.error(
+                    "config reload refused; restart to apply the new OTLP %s", ", ".join(changed)
+                )
+                return
             otlp = replace(loaded, **fixed)
             # One read, so a CA file replaced right now cannot give the two
             # exporters different trust roots.
@@ -123,8 +130,6 @@ class ExporterApp:
             where = f"{path} at line {line}" if line is not None else path
             log.error("config reload failed for %s (%s)", where, type(exc).__name__)
             return
-        if changed and self._otel is not None:
-            log.warning("restart to apply the new OTLP %s", ", ".join(changed))
         if self._otel is not None:
             self._otel.install(metric, otlp)
         if self._logs is not None:
