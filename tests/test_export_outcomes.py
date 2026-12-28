@@ -11,11 +11,18 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import grpc
 import pytest
+import requests
+from opentelemetry.exporter.otlp.proto.http import _common as http_common
 from opentelemetry.proto.collector.metrics.v1 import metrics_service_pb2, metrics_service_pb2_grpc
-from opentelemetry.sdk.metrics.export import MetricExporter, MetricExportResult
+from opentelemetry.sdk.metrics.export import (
+    MetricExporter,
+    MetricExportResult,
+    PeriodicExportingMetricReader,
+)
 
 from zvm_otel_exporter import app as app_module
 from zvm_otel_exporter.batch import ExporterStats, QueuedMetricExporter, RetryQueue
@@ -34,10 +41,12 @@ def _response(answer: str):
     return response
 
 
-def _http(answers: list[str]):
+def _http(answers: list[str], seen: list[dict[str, str]] | None = None):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
             self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if seen is not None:
+                seen.append({name.lower(): value for name, value in self.headers.items()})
             answer = answers.pop(0)
             body = b"" if answer in ("refuse", "busy") else _response(answer).SerializeToString()
             self.send_response(HTTP_STATUS[answer])
@@ -72,11 +81,16 @@ def _grpc(answers: list[str]):
 
 
 def _export(
-    protocol: str, answers: list[str], batches: int, reload: bool = False
+    protocol: str,
+    answers: list[str],
+    batches: int,
+    reload: bool = False,
+    seen: list[dict[str, str]] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> tuple[ExporterStats, list[str]]:
     """Send ``batches`` batches of three samples and return the counters."""
 
-    port, stop = (_http if protocol == "http" else _grpc)(answers)
+    port, stop = _http(answers, seen) if protocol == "http" else _grpc(answers)
     store = SnapshotStore()
     samples = tuple(Sample("zvm.exporter.up", 1.0, {"n": str(n)}) for n in range(3))
     store.update(Snapshot(samples=samples, up=True, stale=False, scraped_at=1))
@@ -86,6 +100,7 @@ def _export(
         endpoint=f"http://127.0.0.1:{port}",
         protocol=protocol,
         insecure=True,
+        headers=headers or {},
         timeout=5,
         backoff_initial=0.05,
         backoff_max=0.1,
@@ -159,6 +174,7 @@ class _Slow(MetricExporter):
 
     def shutdown(self, timeout_millis: float = 0, **_kwargs) -> None:
         self.closed = True
+        self.shutdown_millis = timeout_millis
 
 
 def _queued(inner: _Slow) -> QueuedMetricExporter:
@@ -199,6 +215,75 @@ def test_the_last_sends_get_only_the_time_that_is_left() -> None:
     queue.shutdown(budget_s=0.5)
     assert budgets[0] is None
     assert budgets[1] is not None and 0 < budgets[1] <= 0.5
+
+
+def test_shutdown_keeps_to_the_deadline_the_sdk_reader_passes() -> None:
+    inner = _Slow(1.5)
+    exporter = _queued(inner)
+    reader = PeriodicExportingMetricReader(exporter, export_interval_millis=3_600_000)
+    exporter._queue.push("batch", 1)
+    assert inner.started.wait(2)
+    began = time.monotonic()
+    reader.shutdown(timeout_millis=300)
+    assert time.monotonic() - began < 0.9
+    assert inner.closed
+    assert inner.shutdown_millis <= 300
+    assert exporter.stats.snapshot()[1:] == (0, 1, 0)
+
+
+GENERAL = "OTEL_PYTHON_EXPORTER_OTLP_HTTP_CREDENTIAL_PROVIDER"
+METRICS = "OTEL_PYTHON_EXPORTER_OTLP_HTTP_METRICS_CREDENTIAL_PROVIDER"
+
+
+class _ProviderAuth(requests.auth.AuthBase):
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def __call__(self, request):  # noqa: ANN001
+        request.headers["X-Provider"] = self.name
+        return request
+
+
+@pytest.mark.parametrize(
+    ("variables", "expected"),
+    [
+        ({}, None),
+        ({METRICS: "metrics"}, "metrics"),
+        ({GENERAL: "general", METRICS: "metrics"}, "general"),
+    ],
+)
+def test_metrics_use_the_configured_credential_provider(monkeypatch, variables, expected) -> None:
+    sessions = {}
+    for name in ("general", "metrics"):
+        sessions[name] = requests.Session()
+        sessions[name].auth = _ProviderAuth(name)
+
+    def entry_points(*, group: str, name: str):
+        assert group == "opentelemetry_otlp_credential_provider"
+        return [SimpleNamespace(load=lambda: lambda: sessions[name])]
+
+    for variable in (GENERAL, METRICS):
+        monkeypatch.delenv(variable, raising=False)
+    for variable, name in variables.items():
+        monkeypatch.setenv(variable, name)
+    monkeypatch.setattr(http_common, "entry_points", entry_points)
+    before = {name: dict(session.headers) for name, session in sessions.items()}
+    seen: list[dict[str, str]] = []
+    stats, left = _export("http", ["partial"], batches=1, seen=seen, headers={"X-Site": "a"})
+    assert left == []
+    assert (stats.samples_dropped, stats.samples_exported) == (2, 1)
+    assert seen[0].get("x-provider") == expected
+    assert seen[0]["x-site"] == "a"
+    assert seen[0]["content-type"] == "application/x-protobuf"
+    # A provider may share its session, so this exporter leaves it as it was.
+    assert {name: dict(session.headers) for name, session in sessions.items()} == before
+
+
+def test_a_missing_credential_provider_stops_the_metric_exporter(monkeypatch) -> None:
+    monkeypatch.delenv(GENERAL, raising=False)
+    monkeypatch.setenv(METRICS, "not-installed")
+    with pytest.raises(RuntimeError, match="not-installed"):
+        _export("http", [], batches=0)
 
 
 def test_a_flush_uses_its_timeout_once() -> None:

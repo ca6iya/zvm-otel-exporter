@@ -247,7 +247,10 @@ fn run(args: Vec<String>) -> Result<()> {
     if let Some(endpoint) = &live.endpoint {
         otlp::check_route(endpoint, live.protocol)?;
     }
-    otlp::check_headers(&live.headers)?;
+    // Without an endpoint the snapshot is only printed, so no token is needed.
+    if validate_config || live.endpoint.is_some() {
+        otlp::check_headers(&live.headers)?;
+    }
     if validate_config {
         eprintln!("zvm-agent: configuration ok");
         return Ok(());
@@ -529,13 +532,18 @@ fn reload_config(
         return;
     };
     match config::load_file(Path::new(path), live).and_then(|overlay| {
+        // Queued batches and cumulative counts belong to the first collector.
+        if overlay.settings.endpoint != live.endpoint || overlay.settings.protocol != live.protocol
+        {
+            return Err(Error::new("restart to apply the new endpoint or protocol"));
+        }
         if overlay.settings.metrics && !has_health_addr {
             return Err(Error::new("--metrics requires --health-addr"));
         }
         if let Some(endpoint) = &overlay.settings.endpoint {
             otlp::check_route(endpoint, overlay.settings.protocol)?;
+            otlp::check_headers(&overlay.settings.headers)?;
         }
-        otlp::check_headers(&overlay.settings.headers)?;
         Ok(overlay)
     }) {
         Ok(overlay) => {
@@ -548,11 +556,7 @@ fn reload_config(
             if overlay.settings.flush_interval != live.flush_interval {
                 *next_scrape = Instant::now() + overlay.settings.flush_interval;
             }
-            if overlay.settings.endpoint != live.endpoint
-                || overlay.settings.headers != live.headers
-                || overlay.settings.ca != live.ca
-                || overlay.settings.protocol != live.protocol
-            {
+            if overlay.settings.headers != live.headers || overlay.settings.ca != live.ca {
                 backoff.reset();
                 *next_export = Instant::now();
             }
@@ -648,10 +652,11 @@ Neither input reads /dev/monreader. --monreader is rejected.
 
 OTLP batches sit in a bounded queue. A collector that is down is retried
 with exponential backoff. SIGTERM and SIGINT flush that queue before exit.
-SIGHUP reloads --config (endpoint, batch size, flush interval, temporality,
-enabled domains, headers, CA bundle, and timeout) without dropping batches
-already queued and without restarting /healthz. A request that has started
-keeps the headers and timeout it copied at the start. --temporality is
+SIGHUP reloads --config (batch size, flush interval, temporality, enabled
+domains, headers, CA bundle, and timeout) without dropping batches already
+queued and without restarting /healthz. A file with a new endpoint or
+protocol is refused as a whole; restart instead. A request that has started keeps the
+headers and timeout it copied at the start. --temporality is
 cumulative or delta. Histograms use explicit buckets. Cumulative is the default.
 
 --otlp-endpoint accepts http:// and https://. --otlp-protocol is http (OTLP

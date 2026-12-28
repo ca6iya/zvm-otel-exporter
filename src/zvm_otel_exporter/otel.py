@@ -16,7 +16,7 @@ import ssl
 import tempfile
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from urllib.parse import urlsplit, urlunsplit
 
@@ -38,7 +38,7 @@ from zvm_otel_exporter.config import (
     validate_otlp,
 )
 from zvm_otel_exporter.models import samples_for_export
-from zvm_otel_exporter.transport import OutcomeRecorder, record_grpc, recording_session
+from zvm_otel_exporter.transport import OutcomeRecorder, exporter_session, wrap_grpc
 
 log = logging.getLogger(__name__)
 
@@ -223,12 +223,16 @@ class LiveOtlpExporter(MetricExporter):
         # The queue reads this recorder, so every replacement must use it too.
         self.recorder = recorder
 
-    def export(self, metrics_data, timeout_millis: float = 10_000, **kwargs):  # noqa: ANN001
-        del timeout_millis, kwargs
+    def export(self, metrics_data, timeout_millis: float | None = None, **kwargs):  # noqa: ANN001
+        """Export within the configured timeout, or the caller's shorter one."""
+
+        del kwargs
         with self._lock:
-            _refresh_headers(self._inner, self._config)
-            timeout = max(1, int(self._config.timeout * 1000))
-            return self._inner.export(metrics_data, timeout_millis=timeout)
+            timeout = self._config.timeout
+            if timeout_millis is not None:
+                timeout = min(timeout, max(0.0, timeout_millis / 1000.0))
+            _limit_timeout(self._inner, timeout)
+            return self._inner.export(metrics_data, timeout_millis=timeout * 1000.0)
 
     def force_flush(self, timeout_millis: float = 10_000) -> bool:
         with self._lock:
@@ -237,8 +241,7 @@ class LiveOtlpExporter(MetricExporter):
 
     def shutdown(self, timeout_millis: float = 30_000, **kwargs) -> None:
         del kwargs
-        with self._lock:
-            _call_shutdown(self._inner, timeout_millis)
+        _shutdown_within(self._lock, lambda: self._inner, timeout_millis)
 
     def install(self, inner, config: OtlpConfig) -> None:
         with self._lock:
@@ -258,13 +261,11 @@ class LiveLogExporter:
 
     def export(self, batch):  # noqa: ANN001
         with self._lock:
-            _refresh_headers(self._inner, self._config)
             return self._inner.export(batch)
 
     def shutdown(self, timeout_millis: float = 30_000, **kwargs) -> None:
         del kwargs
-        with self._lock:
-            _call_shutdown(self._inner, timeout_millis)
+        _shutdown_within(self._lock, lambda: self._inner, timeout_millis)
 
     def force_flush(self, timeout_millis: float = 10_000) -> bool:
         with self._lock:
@@ -317,24 +318,6 @@ def read_ca_bundle(config: OtlpConfig) -> CaBundle | None:
     return CaBundle(config.ca_file) if config.ca_file else None
 
 
-def _http_session(config: OtlpConfig, recorder: OutcomeRecorder | None = None):
-    """A session that resolves the header references for every request.
-
-    One SDK export can send several requests, so a retry also sees a token
-    that changed in the meantime.
-    """
-
-    import requests
-
-    def add_headers(request):  # noqa: ANN001
-        request.headers.update(resolve_headers(config.headers))
-        return request
-
-    session = recording_session(recorder) if recorder else requests.Session()
-    session.auth = add_headers
-    return session
-
-
 def build_metric_exporter(
     config: OtlpConfig,
     ca: CaBundle | None = None,
@@ -362,8 +345,7 @@ def build_metric_exporter(
             headers=headers or None,
             timeout=config.timeout,
         )
-        if recorder is not None:
-            record_grpc(exporter, recorder)
+        wrap_grpc(exporter, lambda: resolve_headers(config.headers), recorder)
         return exporter
     from opentelemetry.exporter.otlp.proto.http.metric_exporter import (
         OTLPMetricExporter as HttpExporter,
@@ -374,7 +356,7 @@ def build_metric_exporter(
         headers=headers or None,
         timeout=config.timeout,
         certificate_file=ca.path if ca else None,
-        session=_http_session(config, recorder),
+        session=exporter_session("METRICS", lambda: resolve_headers(config.headers), recorder),
     )
     exporter._zvm_ca = ca  # keeps the private copy open
     return exporter
@@ -392,13 +374,15 @@ def build_log_exporter(config: OtlpConfig, ca: CaBundle | None = None):
         from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
 
         insecure, credentials = _grpc_security(config, endpoint, ca)
-        return OTLPLogExporter(
+        exporter = OTLPLogExporter(
             endpoint=endpoint,
             insecure=insecure,
             credentials=credentials,
             headers=headers or None,
             timeout=config.timeout,
         )
+        wrap_grpc(exporter, lambda: resolve_headers(config.headers))
+        return exporter
     from opentelemetry.exporter.otlp.proto.http._log_exporter import (
         OTLPLogExporter as HttpLogExporter,
     )
@@ -408,7 +392,7 @@ def build_log_exporter(config: OtlpConfig, ca: CaBundle | None = None):
         headers=headers or None,
         timeout=config.timeout,
         certificate_file=ca.path if ca else None,
-        session=_http_session(config),
+        session=exporter_session("LOGS", lambda: resolve_headers(config.headers)),
     )
     exporter._zvm_ca = ca  # keeps the private copy open
     return exporter
@@ -429,16 +413,16 @@ def _transport_headers(headers: dict[str, str], protocol: str) -> dict[str, str]
     return dict(headers)
 
 
-def _refresh_headers(exporter: object, config: OtlpConfig) -> None:
-    """Point a gRPC client at the current environment values.
+def _limit_timeout(exporter: object, seconds: float) -> None:
+    """Set how long the SDK may take for one export, with its retries.
 
-    The caller holds the export lock, so a request that has started keeps the
-    headers it already copied. The HTTP session resolves them per request.
+    The SDK reads this only from its own attribute and ignores the argument of
+    ``export``. Newer versions keep it on the HTTP client inside the exporter.
     """
 
-    if config.protocol == "grpc":
-        headers = _transport_headers(resolve_headers(config.headers), config.protocol)
-        exporter._headers = tuple(headers.items())  # type: ignore[attr-defined]
+    for holder in (exporter, getattr(exporter, "_client", None)):
+        if hasattr(holder, "_timeout"):
+            holder._timeout = seconds
 
 
 def _call_shutdown(exporter: object, timeout_millis: float) -> None:
@@ -454,6 +438,23 @@ def _call_shutdown(exporter: object, timeout_millis: float) -> None:
         shutdown(timeout_millis=timeout_millis)
     else:
         shutdown()
+
+
+def _shutdown_within(
+    lock: threading.Lock, current: Callable[[], object], timeout_millis: float
+) -> None:
+    """Close the exporter within the deadline, also when an export is stuck.
+
+    An export that is still running after the deadline is abandoned.
+    """
+
+    deadline = time.monotonic() + max(0.0, timeout_millis) / 1000.0
+    held = lock.acquire(timeout=max(0.0, timeout_millis) / 1000.0)
+    try:
+        _call_shutdown(current(), max(0.0, deadline - time.monotonic()) * 1000.0)
+    finally:
+        if held:
+            lock.release()
 
 
 def _shutdown_quiet(exporter: object | None) -> None:

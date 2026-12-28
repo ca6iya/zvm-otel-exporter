@@ -12,6 +12,7 @@ the gRPC stub, and limits each request to the time the queue has left.
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from typing import Any
 
 # OTLP says these may be retried. Any 5xx is included, as in zvm-agent.
@@ -70,28 +71,90 @@ class OutcomeRecorder:
             self.refusal = f"gRPC {code}"
 
 
-def recording_session(recorder: OutcomeRecorder):
-    """A requests session for the SDK's OTLP/HTTP exporter."""
+def exporter_session(
+    signal: str,
+    headers: Callable[[], dict[str, str]],
+    recorder: OutcomeRecorder | None = None,
+):
+    """A requests session for an SDK OTLP/HTTP exporter.
+
+    Requests go through the session the SDK would use without this one: the
+    credential provider's, when an operator configured it, or a plain one. A
+    provider that cannot be loaded raises, as it does in the SDK.
+
+    ``signal`` is ``METRICS`` or ``LOGS``. ``headers`` is called for every
+    request, so a retry also sees a token that changed in the meantime. The
+    provider's own authentication is applied after these headers.
+
+    A redirect is an error: following it could hand the headers to another
+    host, and the SDK counts a 3xx answer as a delivered batch.
+    """
 
     import requests
+    from opentelemetry.exporter.otlp.proto.http._common import _load_session_from_envvar
 
-    class RecordingSession(requests.Session):
-        def send(self, request, **kwargs):  # noqa: ANN001
-            wanted = kwargs.get("timeout")
-            wanted = wanted if isinstance(wanted, (int, float)) else None
-            try:
-                kwargs["timeout"] = recorder.request_timeout(wanted)
-            except TimeoutError as exc:
-                raise requests.Timeout(str(exc), request=request) from None
-            response = super().send(request, **kwargs)
-            recorder.http(response.status_code, response.content)
+    # The general provider variable is read first, inside the SDK function.
+    provided = _load_session_from_envvar(
+        f"OTEL_PYTHON_EXPORTER_OTLP_HTTP_{signal}_CREDENTIAL_PROVIDER"
+    )
+    selected = provided if provided is not None else requests.Session()
+
+    def add_headers(request):  # noqa: ANN001
+        request.headers.update(headers())
+        return request
+
+    if provided is None:
+        # As authentication, the headers also win over a .netrc entry.
+        selected.auth = add_headers
+
+    class ExporterSession(requests.Session):
+        """Holds the SDK's settings. The selected session is never changed,
+        because a provider may share it with other exporters."""
+
+        def request(self, method, url, **kwargs):  # noqa: ANN001
+            if recorder is not None:
+                wanted = kwargs.get("timeout")
+                wanted = wanted if isinstance(wanted, (int, float)) else None
+                try:
+                    kwargs["timeout"] = recorder.request_timeout(wanted)
+                except TimeoutError as exc:
+                    raise requests.Timeout(str(exc)) from None
+            kwargs["headers"] = {**self.headers, **(kwargs.get("headers") or {})}
+            if provided is not None:
+                kwargs["headers"].update(headers())
+            kwargs.setdefault("verify", self.verify)
+            kwargs.setdefault("cert", self.cert)
+            kwargs["allow_redirects"] = False
+            response = selected.request(method, url, **kwargs)
+            status = response.status_code
+            if recorder is not None:
+                recorder.http(status, response.content)
+            if 300 <= status < 400:
+                response.close()
+                raise requests.TooManyRedirects(f"OTLP redirect refused (HTTP {status})")
+            if status >= 400:
+                # Older SDKs log this body, and a collector may echo a header in it.
+                response._content = b""
             return response
 
-    return RecordingSession()
+        def close(self) -> None:
+            selected.close()
+            super().close()
+
+    session = ExporterSession()
+    session.headers.clear()  # the selected session has its own defaults
+    return session
 
 
-def record_grpc(exporter: Any, recorder: OutcomeRecorder) -> None:
+def wrap_grpc(
+    exporter: Any,
+    headers: Callable[[], dict[str, str]],
+    recorder: OutcomeRecorder | None = None,
+) -> None:
     """Watch the calls an SDK OTLP/gRPC exporter makes.
+
+    ``headers`` is called for every call, so a retry inside the SDK also sees
+    a token that changed in the meantime.
 
     The SDK builds a new stub when it reconnects, so the factory is wrapped
     as well as the stub that is already there.
@@ -100,20 +163,31 @@ def record_grpc(exporter: Any, recorder: OutcomeRecorder) -> None:
     factory = exporter._stub
 
     def recording(channel):  # noqa: ANN001
-        return _RecordingStub(factory(channel), recorder)
+        return _ExporterStub(factory(channel), headers, recorder)
 
     exporter._stub = recording
-    exporter._client = _RecordingStub(exporter._client, recorder)
+    exporter._client = _ExporterStub(exporter._client, headers, recorder)
 
 
-class _RecordingStub:
-    def __init__(self, stub: Any, recorder: OutcomeRecorder) -> None:
+class _ExporterStub:
+    def __init__(
+        self,
+        stub: Any,
+        headers: Callable[[], dict[str, str]],
+        recorder: OutcomeRecorder | None,
+    ) -> None:
         self._stub = stub
+        self._headers = headers
         self._recorder = recorder
 
     def Export(self, request, metadata=None, timeout=None):  # noqa: ANN001, N802
         import grpc
 
+        current = {name.lower(): value for name, value in self._headers().items()}
+        kept = [(name, value) for name, value in metadata or () if name.lower() not in current]
+        metadata = (*kept, *current.items())
+        if self._recorder is None:
+            return self._stub.Export(request=request, metadata=metadata, timeout=timeout)
         limit = self._recorder.request_timeout(timeout)
         try:
             response = self._stub.Export(request=request, metadata=metadata, timeout=limit)

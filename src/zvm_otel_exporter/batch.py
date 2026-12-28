@@ -433,13 +433,23 @@ class QueuedMetricExporter(MetricExporter):
     def force_flush(self, timeout_millis: float = 10_000) -> bool:
         return self._queue.wait_until_empty(timeout_millis / 1000.0)
 
-    def shutdown(self, timeout_millis: float = 30_000, **kwargs: object) -> None:
+    def shutdown(
+        self, timeout_millis: float = 30_000, timeout: float | None = None, **kwargs: object
+    ) -> None:
+        """Drain the queue and close the exporter within one deadline.
+
+        The SDK's periodic reader passes its remaining milliseconds as ``timeout``.
+        """
+
         if self._closed:
             return
         self._closed = True
-        self._queue.shutdown(budget_s=max(0.0, timeout_millis / 1000.0))
+        budget_s = max(0.0, (timeout_millis if timeout is None else timeout) / 1000.0)
+        deadline = time.monotonic() + budget_s
+        self._queue.shutdown(budget_s=budget_s)
+        remaining = max(0.0, deadline - time.monotonic())
         try:
-            self._inner.shutdown(timeout_millis=timeout_millis, **kwargs)
+            self._inner.shutdown(timeout_millis=remaining * 1000.0, **kwargs)
         except Exception as exc:
             log.warning("OTLP exporter shutdown failed (%s)", type(exc).__name__)
 
@@ -450,7 +460,12 @@ class QueuedMetricExporter(MetricExporter):
         recorder = self._recorder
         if recorder is not None:
             recorder.begin(timeout)
-        result = self._inner.export(payload, timeout_millis=timeout * 1000.0)
+        try:
+            result = self._inner.export(payload, timeout_millis=timeout * 1000.0)
+        except Exception:
+            if recorder is not None and recorder.refusal is not None:
+                raise ExportRefused(recorder.refusal) from None
+            raise
         if result == MetricExportResult.SUCCESS:
             return recorder.rejected if recorder is not None else 0
         if recorder is not None:
