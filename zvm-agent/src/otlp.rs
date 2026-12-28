@@ -198,6 +198,8 @@ fn rejected_count(body: &str) -> Option<u64> {
     const KEY: &str = "\"rejectedDataPoints\"";
     let rest = body.split_once(KEY)?.1.trim_start();
     let rest = rest.strip_prefix(':')?.trim_start();
+    // OTLP/JSON writes a 64-bit integer as a string; a bare number is also valid.
+    let rest = rest.strip_prefix('"').unwrap_or(rest);
     let digits = rest
         .chars()
         .take_while(|ch| ch.is_ascii_digit())
@@ -386,6 +388,10 @@ mod tests {
     fn partial_success_reports_rejected_points_and_does_not_invent_zero() {
         let body = "HTTP/1.1 200 OK\r\nContent-Length: 48\r\n\r\n{\"partialSuccess\":{\"rejectedDataPoints\":3}}";
         assert_eq!(rejected_data_points(body, false).unwrap(), 3);
+        let quoted = "HTTP/1.1 200 OK\r\n\r\n{\"partialSuccess\":{\"rejectedDataPoints\":\"12\"}}";
+        assert_eq!(rejected_data_points(quoted, false).unwrap(), 12);
+        let cut = "HTTP/1.1 200 OK\r\n\r\n{\"partialSuccess\":{\"rejectedDataPoints\":\"12";
+        assert!(rejected_data_points(cut, true).is_err());
         let zero = "HTTP/1.1 200 OK\r\n\r\n{\"partialSuccess\":{\"rejectedDataPoints\":0}}";
         assert_eq!(rejected_data_points(zero, false).unwrap(), 0);
         let empty = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";

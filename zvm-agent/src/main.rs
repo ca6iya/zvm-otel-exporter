@@ -227,13 +227,28 @@ fn run(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+/// Print a response that ends a batch without storing all of it. The queue
+/// drops that batch, so this line is the only record of why.
+fn report_rejection(result: Result<()>) -> Result<()> {
+    if let Err(err) = &result {
+        if !err.retryable() {
+            eprintln!("zvm-agent: {err}; not retrying");
+        }
+    }
+    result
+}
+
 fn send_ready(ring: &mut Ring, endpoint: &str, post_timeout: Duration, stats: &Stats) -> bool {
     let deadline = Instant::now() + post_timeout;
     let progress = queue::export_queued(
         ring,
         |body| {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            otlp::post_metrics(endpoint, body, post_timeout.min(remaining))
+            report_rejection(otlp::post_metrics(
+                endpoint,
+                body,
+                post_timeout.min(remaining),
+            ))
         },
         signals::stop_requested,
         deadline,
@@ -254,6 +269,7 @@ fn flush(
     strict: bool,
 ) -> Result<()> {
     let deadline = Instant::now() + flush_timeout;
+    let mut undelivered: u64 = 0;
     while !ring.is_empty() && Instant::now() < deadline {
         let slice = post_timeout.min(deadline.saturating_duration_since(Instant::now()));
         if slice.is_zero() {
@@ -266,13 +282,18 @@ fn flush(
                 if remaining.is_zero() {
                     return Err(Error::new("flush deadline reached"));
                 }
-                otlp::post_metrics(endpoint, body, post_timeout.min(remaining))
+                report_rejection(otlp::post_metrics(
+                    endpoint,
+                    body,
+                    post_timeout.min(remaining),
+                ))
             },
             || false,
             deadline,
         );
         stats.add_exported(progress.exported);
         stats.add_dropped(progress.dropped);
+        undelivered = undelivered.saturating_add(progress.dropped);
         stats.set_depth(ring.len() as u64);
         if ring.is_empty() {
             break;
@@ -290,13 +311,13 @@ fn flush(
         thread::sleep(delay);
     }
     let leftover = ring.take_samples();
-    if leftover == 0 {
-        stats.set_depth(0);
-        return Ok(());
-    }
     stats.add_dropped(leftover);
     stats.set_depth(0);
-    let message = format!("OTLP export failed; {leftover} samples were not delivered");
+    undelivered = undelivered.saturating_add(leftover);
+    if undelivered == 0 {
+        return Ok(());
+    }
+    let message = format!("OTLP export failed; {undelivered} samples were not delivered");
     if strict {
         return Err(Error::new(message));
     }
