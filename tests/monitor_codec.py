@@ -25,6 +25,14 @@ STORAGE_LEN = 29
 SCHEDULER_LEN = 21
 USER_LEN = 21
 DASD_LEN = 21
+V2_LENGTHS = {
+    (DOMAIN_SYSTEM, 1): SYSTEM_LEN,
+    (DOMAIN_PROCESSOR, 1): PROCESSOR_LEN,
+    (DOMAIN_STORAGE, 1): STORAGE_LEN,
+    (DOMAIN_USER, 1): SCHEDULER_LEN,
+    (DOMAIN_USER, 2): USER_LEN,
+    (DOMAIN_DASD, 1): DASD_LEN,
+}
 
 
 @dataclass
@@ -70,7 +78,7 @@ def decode_frames(data: bytes) -> Decode:
             if length == FRAME_LEN and frame[4] == 1 and frame[5] == 1:
                 in_junk = False
                 guest = _guest(frame)
-                if guest is not None:
+                if guest is not None and not _hides_a_frame(data, index, index + FRAME_LEN, False):
                     parsed.guests.append(guest)
                     index += FRAME_LEN
                 else:
@@ -92,6 +100,11 @@ def decode_frames(data: bytes) -> Decode:
             continue
         frame = data[index : index + length]
         if not _checksum_ok(frame):
+            parsed.truncated, in_junk = _note(parsed.truncated, in_junk)
+            index += 1
+            continue
+        past_end_only = (frame[4], frame[5]) not in V2_LENGTHS
+        if _hides_a_frame(data, index, index + length, past_end_only):
             parsed.truncated, in_junk = _note(parsed.truncated, in_junk)
             index += 1
             continue
@@ -162,6 +175,29 @@ def _note(counter: int, in_junk: bool) -> tuple[int, bool]:
     return counter, in_junk
 
 
+def _hides_a_frame(data: bytes, start: int, end: int, past_end_only: bool) -> bool:
+    """Whether an intact known frame starts inside start..end."""
+
+    stops = (_known_frame_end(data, at) for at in range(start + 1, end))
+    return any(stop is not None and (not past_end_only or stop > end) for stop in stops)
+
+
+def _known_frame_end(data: bytes, at: int) -> int | None:
+    end = at + int.from_bytes(data[at : at + 2], "big")
+    frame = data[at:end]
+    if len(frame) < MIN_V2 or end > len(data) or frame[2] != MAGIC:
+        return None
+    if frame[3] == 1:
+        known = len(frame) == FRAME_LEN and frame[4] == 1 and frame[5] == 1
+        return end if known and _guest(frame) is not None else None
+    needed = V2_LENGTHS.get((frame[4], frame[5]))
+    if frame[3] != 2 or needed is None or not needed <= len(frame) <= MAX_FRAME:
+        return None
+    if (frame[4], frame[5]) == (DOMAIN_USER, 2) and _userid(frame, 8) is None:
+        return None
+    return end if _checksum_ok(frame) else None
+
+
 def _checksum_ok(frame: bytes) -> bool:
     if len(frame) < 9:
         return False
@@ -193,20 +229,13 @@ def _userid(frame: bytes, offset: int) -> str | None:
 def _valid_userid(userid: str) -> bool:
     if not 1 <= len(userid) <= 8:
         return False
-    return all(char.isalnum() or char in "$#@" for char in userid)
+    return userid.isascii() and all(char.isalnum() or char in "$#@" for char in userid)
 
 
 def _take_v2(parsed: Decode, frame: bytes) -> None:
     domain = frame[4]
     record = frame[5]
-    needed = {
-        (DOMAIN_SYSTEM, 1): SYSTEM_LEN,
-        (DOMAIN_PROCESSOR, 1): PROCESSOR_LEN,
-        (DOMAIN_STORAGE, 1): STORAGE_LEN,
-        (DOMAIN_USER, 1): SCHEDULER_LEN,
-        (DOMAIN_USER, 2): USER_LEN,
-        (DOMAIN_DASD, 1): DASD_LEN,
-    }.get((domain, record))
+    needed = V2_LENGTHS.get((domain, record))
     if needed is None:
         parsed.unknown += 1
         return

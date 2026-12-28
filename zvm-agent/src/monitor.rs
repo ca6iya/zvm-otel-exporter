@@ -343,6 +343,13 @@ pub fn parse_frames(bytes: &[u8]) -> FrameParse {
             {
                 in_junk = false;
                 match decode_guest(frame) {
+                    // Version 1 has no checksum, so a frame inside this one
+                    // means only a cut-off header was here.
+                    Some(_) if hides_a_frame(bytes, index, index + FRAME_LEN, false) => {
+                        parsed.skipped = parsed.skipped.saturating_add(1);
+                        in_junk = true;
+                        index += 1;
+                    }
                     Some(guest) => {
                         parsed.guests.push(guest);
                         index += FRAME_LEN;
@@ -379,7 +386,16 @@ pub fn parse_frames(bytes: &[u8]) -> FrameParse {
             index += 1;
             continue;
         }
-        match decode_v2(frame) {
+        let decoded = decode_v2(frame);
+        // An unknown record may carry any bytes, so only a frame that runs
+        // past its end proves that its length is wrong.
+        let past_end_only = matches!(decoded, V2::Unknown);
+        if hides_a_frame(bytes, index, index + length, past_end_only) {
+            note_junk(&mut parsed.truncated, &mut in_junk);
+            index += 1;
+            continue;
+        }
+        match decoded {
             V2::System(sample) => parsed.systems.push(sample),
             V2::Processor(sample) => parsed.processors.push(sample),
             V2::Storage(sample) => parsed.storage.push(sample),
@@ -393,6 +409,36 @@ pub fn parse_frames(bytes: &[u8]) -> FrameParse {
         index += length;
     }
     parsed
+}
+
+/// Whether an intact known frame starts inside `start..end`.
+///
+/// A cut-off frame can borrow bytes from the next frame and still look
+/// complete. The checksum is one byte, so it does not rule that out.
+fn hides_a_frame(bytes: &[u8], start: usize, end: usize, past_end_only: bool) -> bool {
+    (start + 1..end)
+        .filter_map(|at| known_frame_end(bytes, at))
+        .any(|stop| !past_end_only || stop > end)
+}
+
+fn known_frame_end(bytes: &[u8], at: usize) -> Option<usize> {
+    if bytes.get(at + 2) != Some(&MAGIC) {
+        return None;
+    }
+    let length = u16_at(bytes, at)? as usize;
+    let end = at + length;
+    let known = match *bytes.get(at + 3)? {
+        VERSION if length == FRAME_LEN => {
+            let frame = bytes.get(at..end)?;
+            frame[4] == SYNTHETIC_DOMAIN && frame[5] == RECORD_CPU && decode_guest(frame).is_some()
+        }
+        VERSION2 if (MIN_V2..=MAX_FRAME).contains(&length) => {
+            let frame = bytes.get(at..end)?;
+            !matches!(decode_v2(frame), V2::Unknown | V2::Truncated) && checksum_ok(frame)
+        }
+        _ => false,
+    };
+    known.then_some(end)
 }
 
 fn note_junk(counter: &mut u64, in_junk: &mut bool) {
@@ -738,6 +784,57 @@ mod tests {
         assert_eq!(parsed.guests[0].id, "LINUX1");
         assert_eq!(parsed.guests[0].cpu_time_seconds, 1.5);
         assert!(parsed.skipped >= 1);
+    }
+
+    #[test]
+    fn a_cut_v1_header_does_not_swallow_a_user_frame() {
+        let mut raw = encode_frame("LINUX1", 1_500_000).unwrap()[..8].to_vec();
+        raw.extend(encode_user("LINUX1", 3).unwrap());
+        let parsed = parse_frames(&raw);
+        assert!(parsed.guests.is_empty());
+        assert_eq!(parsed.users.len(), 1);
+        assert_eq!(parsed.users[0].depth, 3);
+        assert_eq!((parsed.skipped, parsed.truncated), (1, 0));
+    }
+
+    #[test]
+    fn a_cut_v2_header_does_not_borrow_the_next_checksum() {
+        let system = encode_system(8, 250_000);
+        let mut raw = system[..8].to_vec();
+        raw.extend_from_slice(&system);
+        let parsed = parse_frames(&raw);
+        assert_eq!(parsed.systems.len(), 1);
+        assert_eq!(parsed.systems[0].cpu_count, 8);
+        assert_eq!(parsed.systems[0].utilization, 0.25);
+        assert_eq!((parsed.skipped, parsed.truncated), (0, 1));
+    }
+
+    #[test]
+    fn every_cut_frame_leaves_the_next_two_frames_alone() {
+        let frames = [
+            encode_system(8, 250_000),
+            encode_processor(1, 200_000, 800),
+            encode_storage(10, 4, 1),
+            encode_scheduler(1, 2, 3),
+            encode_user("LINUX1", 3).unwrap(),
+            encode_dasd(0x0191, 3, 4),
+            encode_frame("LINUX1", 1_500_000).unwrap(),
+        ];
+        for cut in &frames {
+            for first in &frames {
+                for second in &frames {
+                    let tail = [first.as_slice(), second.as_slice()].concat();
+                    let mut want = parse_frames(&tail);
+                    for keep in 1..cut.len() {
+                        let mut got = parse_frames(&[&cut[..keep], &tail].concat());
+                        assert_eq!(got.skipped + got.truncated, 1, "{cut:?} cut at {keep}");
+                        (got.skipped, got.truncated) = (0, 0);
+                        (want.skipped, want.truncated) = (0, 0);
+                        assert_eq!(got, want, "{cut:?} cut at {keep}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
