@@ -6,7 +6,8 @@
 The periodic reader hands each export to this queue and returns. A single
 drain thread sends the oldest batch. A collector that is down leaves the
 batch queued. The oldest queued batch is dropped only when a newer one
-will not fit. Shutdown sends what is left, then gives up on the rest.
+will not fit, or when the collector refuses it for good. Shutdown sends what
+is left, then gives up on the rest and logs how many samples that was.
 """
 
 from __future__ import annotations
@@ -21,6 +22,8 @@ from dataclasses import dataclass, is_dataclass, replace
 from typing import Any
 
 from opentelemetry.sdk.metrics.export import MetricExporter, MetricExportResult
+
+from zvm_otel_exporter.transport import ExportRefused, OutcomeRecorder
 
 log = logging.getLogger(__name__)
 
@@ -88,12 +91,17 @@ class Backoff:
 
 
 class RetryQueue:
-    """Ring of pending batches. One drain thread owns the send calls."""
+    """Ring of pending batches. One drain thread owns the send calls.
+
+    ``send`` gets the payload and the seconds left for it, or ``None`` when
+    only its own timeout applies. It returns how many samples the collector
+    rejected, and raises :class:`ExportRefused` when a resend is not allowed.
+    """
 
     def __init__(
         self,
         capacity: int,
-        send: Callable[[object], None],
+        send: Callable[[object, float | None], int | None],
         stats: ExporterStats,
         initial: float,
         maximum: float,
@@ -111,7 +119,7 @@ class RetryQueue:
         self._inflight: int | None = None
         self._cv = threading.Condition()
         self._stop = threading.Event()
-        self._shutdown_budget = 10.0
+        self._deadline = float("inf")
         self._last_delay = initial
         self._thread: threading.Thread | None = None
         self._closed = False
@@ -152,17 +160,35 @@ class RetryQueue:
                 self._cv.wait(timeout=min(0.05, remaining))
             return not self._queue
 
-    def shutdown(self, budget_s: float = 10.0, join_extra: float = 0.0) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._shutdown_budget = budget_s
-        self._stop.set()
+    def shutdown(self, budget_s: float = 10.0) -> None:
+        """Send what is left for ``budget_s`` seconds, then drop the rest.
+
+        Every batch is counted when this returns. A request still in flight
+        counts as dropped, because its answer comes too late to matter.
+        """
+
         with self._cv:
+            if self._closed:
+                return
+            self._closed = True
+            self._deadline = time.monotonic() + budget_s
+            self._stop.set()
             self._cv.notify_all()
         if self._thread is not None:
-            self._thread.join(timeout=budget_s + join_extra + 1.0)
+            self._thread.join(timeout=budget_s)
             self._thread = None
+        self._drop_leftovers()
+
+    def _drop_leftovers(self) -> None:
+        with self._cv:
+            self._inflight = None
+            samples = sum(item.samples for item in self._queue)
+            self._queue.clear()
+            self._stats.add_dropped(samples)
+            self._stats.set_depth(0)
+            self._cv.notify_all()
+        if samples:
+            log.warning("OTLP shutdown dropped %s samples that were not delivered", samples)
 
     def _sleep_until_stop(self, delay: float) -> None:
         self._stop.wait(delay)
@@ -209,8 +235,14 @@ class RetryQueue:
             return item
 
     def _deliver(self, item: _Pending, pause: bool = True) -> bool:
+        rejected = 0
+        refused = None
+        budget = self._deadline - time.monotonic()
         try:
-            self._send(item.payload)
+            rejected = self._send(item.payload, None if budget == float("inf") else budget) or 0
+        except ExportRefused as exc:
+            refused = exc
+            rejected = item.samples
         except Exception as exc:
             with self._cv:
                 if self._inflight == item.seq:
@@ -228,38 +260,34 @@ class RetryQueue:
         with self._cv:
             if self._inflight == item.seq:
                 self._inflight = None
+            rejected = min(rejected, item.samples)
             if self._queue and self._queue[0].seq == item.seq:
                 self._queue.popleft()
-                self._stats.add_exported(item.samples)
+                self._stats.add_exported(item.samples - rejected)
+                self._stats.add_dropped(rejected)
                 self._stats.set_depth(len(self._queue))
             self._cv.notify_all()
+        if refused is not None:
+            log.error("OTLP export refused (%s); dropped %s samples", refused, rejected)
+        elif rejected:
+            log.warning("OTLP collector rejected %s of %s samples", rejected, item.samples)
         self._backoff.reset()
         return True
 
     def _flush_remaining(self) -> None:
-        deadline = time.monotonic() + self._shutdown_budget
-        while time.monotonic() < deadline:
+        while time.monotonic() < self._deadline:
             with self._cv:
                 if not self._queue:
-                    self._stats.set_depth(0)
                     return
                 item = self._queue[0]
                 self._inflight = item.seq
             if self._deliver(item, pause=False):
                 continue
-            remaining = deadline - time.monotonic()
+            remaining = self._deadline - time.monotonic()
             if remaining <= 0:
                 break
             # failure() already advanced the schedule; sleep the delay it returned.
             time.sleep(min(self._last_delay, remaining))
-        with self._cv:
-            if self._inflight is not None:
-                self._inflight = None
-            while self._queue:
-                leftover = self._queue.popleft()
-                self._stats.add_dropped(leftover.samples)
-            self._stats.set_depth(0)
-            self._cv.notify_all()
 
 
 def count_samples(metrics_data: object) -> int:
@@ -366,12 +394,14 @@ class QueuedMetricExporter(MetricExporter):
         timeout_millis: int,
         stats: ExporterStats | None = None,
         sleeper: Callable[[float], None] | None = None,
+        recorder: OutcomeRecorder | None = None,
     ) -> None:
         super().__init__(
             preferred_temporality=getattr(inner, "_preferred_temporality", None),
             preferred_aggregation=getattr(inner, "_preferred_aggregation", None),
         )
         self._inner: Any = inner
+        self._recorder = recorder
         self._timeout_millis = timeout_millis
         self._closed = False
         self.stats = stats if stats is not None else ExporterStats()
@@ -404,16 +434,25 @@ class QueuedMetricExporter(MetricExporter):
         if self._closed:
             return
         self._closed = True
-        self._queue.shutdown(
-            budget_s=max(0.0, timeout_millis / 1000.0),
-            join_extra=self._timeout_millis / 1000.0,
-        )
+        self._queue.shutdown(budget_s=max(0.0, timeout_millis / 1000.0))
         try:
             self._inner.shutdown(timeout_millis=timeout_millis, **kwargs)
         except Exception as exc:
             log.warning("OTLP exporter shutdown failed (%s)", type(exc).__name__)
 
-    def _transmit(self, payload: object) -> None:
-        result = self._inner.export(payload, timeout_millis=self._timeout_millis)
-        if result != MetricExportResult.SUCCESS:
-            raise ConnectionError("OTLP export was not accepted")
+    def _transmit(self, payload: object, budget_s: float | None = None) -> int:
+        timeout = self._timeout_millis / 1000.0
+        if budget_s is not None:
+            timeout = max(0.0, min(timeout, budget_s))
+        recorder = self._recorder
+        if recorder is not None:
+            recorder.begin(timeout)
+        result = self._inner.export(payload, timeout_millis=timeout * 1000.0)
+        if result == MetricExportResult.SUCCESS:
+            return recorder.rejected if recorder is not None else 0
+        if recorder is not None:
+            if recorder.refusal is not None:
+                raise ExportRefused(recorder.refusal)
+            if not recorder.attempted and not self._closed:
+                raise ExportRefused("the SDK could not encode the batch")
+        raise ConnectionError("OTLP export was not accepted")

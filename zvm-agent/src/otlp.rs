@@ -141,7 +141,7 @@ fn read_response(stream: &mut dyn Read) -> Result<Vec<u8>> {
                 }
                 let take = n.min(room);
                 response.extend_from_slice(&buf[..take]);
-                if response.len() == RESPONSE_CAP as usize {
+                if response.len() == RESPONSE_CAP as usize || response_complete(&response) {
                     break;
                 }
             }
@@ -157,6 +157,50 @@ fn read_response(stream: &mut dyn Read) -> Result<Vec<u8>> {
 }
 
 const RESPONSE_CAP: u64 = 8192;
+
+/// Whether the whole response has arrived, by its own framing. A collector
+/// that answers and then resets the connection has still answered.
+fn response_complete(response: &[u8]) -> bool {
+    let Some(split) = response.windows(4).position(|part| part == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&response[..split]).to_ascii_lowercase();
+    let body = &response[split + 4..];
+    let field = |name: &str| {
+        head.lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.trim() == name)
+            .map(|(_, value)| value.trim().to_string())
+    };
+    if let Some(coding) = field("transfer-encoding") {
+        return coding.ends_with("chunked") && chunks_complete(body);
+    }
+    match field("content-length").map(|value| value.parse::<usize>()) {
+        Some(Ok(length)) => body.len() >= length,
+        _ => false,
+    }
+}
+
+fn chunks_complete(mut body: &[u8]) -> bool {
+    loop {
+        let Some(end) = body.windows(2).position(|part| part == b"\r\n") else {
+            return false;
+        };
+        let line = String::from_utf8_lossy(&body[..end]);
+        let digits = line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(digits, 16) else {
+            return false;
+        };
+        if size == 0 {
+            return true;
+        }
+        let Some(rest) = size.checked_add(end + 4).and_then(|used| body.get(used..)) else {
+            return false;
+        };
+        body = rest;
+    }
+}
 
 fn connect_timeout(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
     let addrs = (host, port)
@@ -382,6 +426,22 @@ mod tests {
         )
         .unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_response_is_complete_by_its_own_framing() {
+        let sized = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd";
+        assert!(response_complete(sized));
+        assert!(!response_complete(&sized[..sized.len() - 1]));
+        assert!(!response_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
+        ));
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+        assert!(response_complete(chunked));
+        assert!(!response_complete(&chunked[..chunked.len() - 6]));
+        let huge = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n";
+        assert!(!response_complete(huge));
+        assert!(!response_complete(b"HTTP/1.1 200 OK\r\n\r\nabc"));
     }
 
     #[test]
