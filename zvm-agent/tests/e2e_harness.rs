@@ -436,6 +436,15 @@ fn validate_config_and_dump_schema() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains(expected), "{err}");
     }
+    // Printing a snapshot sends nothing, so it does not need the token.
+    let printed = Command::new(env!("CARGO_BIN_EXE_zvm-agent"))
+        .env_remove("ZVM_AGENT_TEST_UNSET")
+        .args(["--once", "--otlp-header"])
+        .arg("Authorization=bearer-env:ZVM_AGENT_TEST_UNSET")
+        .output()
+        .unwrap();
+    assert!(printed.status.success());
+    assert!(printed.stdout.starts_with(b"{"));
 
     let bad_endpoint = Command::new(env!("CARGO_BIN_EXE_zvm-agent"))
         .arg("--otlp-endpoint")

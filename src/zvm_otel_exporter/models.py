@@ -65,6 +65,8 @@ def cap_series(snapshot: Snapshot, max_series: int) -> tuple[Snapshot, int]:
             variable.append(sample)
         else:
             steady.append(sample)
+    # Collection order can change between scrapes; the kept series must not.
+    variable.sort(key=lambda sample: (sample.name, sorted(sample.attributes.items())))
     room = max(0, max_series - len(steady))
     omitted = variable[room:]
     kept = steady + variable[:room]

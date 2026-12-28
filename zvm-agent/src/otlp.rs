@@ -281,6 +281,7 @@ pub fn post_export(target: &ExportTarget, body: &str) -> Result<()> {
     if target.timeout.is_zero() {
         return Err(Error::new("OTLP export timed out"));
     }
+    check_route(&target.endpoint, target.protocol)?;
     let headers = resolve_headers(&target.headers)?;
     let url = parse_http(&target.endpoint)?;
     if target.protocol == Protocol::Grpc {
@@ -712,8 +713,10 @@ pub fn check_endpoint(endpoint: &str) -> Result<()> {
 /// gRPC always calls the MetricsService route, so a path in the endpoint would
 /// be ignored and the data could reach another backend behind a gateway.
 pub fn check_route(endpoint: &str, protocol: Protocol) -> Result<()> {
-    let url = parse_http(endpoint)?;
-    if protocol == Protocol::Grpc && !matches!(url.path.as_str(), "/" | "/v1/metrics") {
+    parse_http(endpoint)?;
+    let after_scheme = endpoint.split_once("://").map_or("", |(_, rest)| rest);
+    let path = after_scheme.split_once('/').map_or("", |(_, path)| path);
+    if protocol == Protocol::Grpc && !path.is_empty() {
         return Err(Error::new(
             "OTLP endpoint must not have a path when the protocol is grpc",
         ));
@@ -1096,14 +1099,14 @@ mod tests {
 
     #[test]
     fn grpc_refuses_an_endpoint_path_it_would_ignore() {
-        let routed = "https://gateway.example/tenant-a/otlp";
-        assert!(check_route(routed, Protocol::Http).is_ok());
-        assert!(check_route(routed, Protocol::Grpc).is_err());
-        for plain in [
-            "https://gateway.example",
-            "https://gateway.example:4317/",
-            "http://127.0.0.1:4318/v1/metrics",
+        for routed in [
+            "https://gateway.example/tenant-a/otlp",
+            "https://gateway.example/v1/metrics",
         ] {
+            assert!(check_route(routed, Protocol::Http).is_ok());
+            assert!(check_route(routed, Protocol::Grpc).is_err());
+        }
+        for plain in ["https://gateway.example", "https://gateway.example:4317/"] {
             assert!(check_route(plain, Protocol::Grpc).is_ok(), "{plain}");
         }
     }

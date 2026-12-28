@@ -126,6 +126,45 @@ def test_accept_uses_the_most_specific_range(accept: str, openmetrics: bool) -> 
     assert _select_openmetrics(accept, "prometheus") is openmetrics
 
 
+@pytest.mark.parametrize(
+    ("accept", "openmetrics"),
+    [
+        ("application/openmetrics-text;version=0.0.1, text/plain;version=0.0.4;q=0.5", False),
+        ("application/openmetrics-text;version=1.0.0, text/plain;version=0.0.4;q=0.5", True),
+        ('application/openmetrics-text;version="1.0.0";q=0.5, text/plain;version=1.0.0', True),
+        ("text/plain;version=0.0.4", False),
+        ("text/*;q=0.5, */*;q=0.1", False),
+        ("*/*", True),
+        ("text/html, */*;q=0.8", True),
+    ],
+)
+def test_accept_names_a_version_or_plain_text(accept: str, openmetrics: bool) -> None:
+    assert _select_openmetrics(accept, "openmetrics") is openmetrics
+
+
+def test_the_capped_series_do_not_depend_on_collection_order() -> None:
+    samples = [Sample("zvm.guest.power.state", 1.0, {"zvm.guest.id": f"G{n}"}) for n in range(6)]
+    kept = set()
+    for order in (samples, samples[::-1], samples[3:] + samples[:3]):
+        snapshot = Snapshot(samples=tuple(order), up=True, stale=False, scraped_at=1)
+        capped, omitted = cap_series(snapshot, 2)
+        assert omitted == 4
+        kept.add(tuple(sample.attributes["zvm.guest.id"] for sample in capped.samples))
+    assert kept == {("G0", "G1")}
+
+
+def test_a_max_series_that_is_not_a_number_is_a_config_error(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text("feilong:\n  enabled: false\nmax_series: many\n", encoding="utf-8")
+    assert main(["--config", str(config), "--validate-config"]) == 2
+    assert "max_series must be a whole number" in capsys.readouterr().err
+    monkeypatch.setenv("ZVM_EXPORTER_MAX_SERIES", "many")
+    assert main(["--validate-config"]) == 2
+    assert "ZVM_EXPORTER_MAX_SERIES must be a whole number" in capsys.readouterr().err
+
+
 def test_http_rereads_a_bearer_file(tmp_path: Path) -> None:
     token = tmp_path / "token"
     token.write_text("alpha-token\n", encoding="utf-8")

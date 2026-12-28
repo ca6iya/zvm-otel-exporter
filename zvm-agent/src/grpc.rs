@@ -191,10 +191,10 @@ pub fn exchange_until<S: Read + Write>(
     payload.extend_from_slice(&(u32::try_from(message.len()).unwrap_or(u32::MAX)).to_be_bytes());
     payload.extend_from_slice(message);
 
+    let mut sent = 0_usize;
     if payload.is_empty() {
         write_frame(stream, 0, 0x01, 1, &[], deadline)?;
     } else {
-        let mut sent = 0_usize;
         while sent < payload.len() && !state.stream_ended {
             while (state.conn_send_window <= 0 || state.stream_send_window <= 0)
                 && !state.stream_ended
@@ -223,6 +223,14 @@ pub fn exchange_until<S: Read + Write>(
         state.handle_frame(stream, frame, deadline)?;
     }
 
+    if sent < payload.len() {
+        // A refusal can come early. A success cannot cover data that the
+        // collector never received.
+        grpc_status(&state.headers)?;
+        return Err(Error::new(
+            "OTLP collector answered before the whole batch was sent",
+        ));
+    }
     finish_response(&state.headers, &state.response_data)
 }
 
@@ -453,10 +461,9 @@ fn finish_response(headers: &[(String, String)], response_data: &[u8]) -> Result
     grpc_status(headers)?;
     if response_data.is_empty() {
         // An accepted batch gets a message, even if it is empty (5 bytes of
-        // framing). Without one there is no proof that the batch was stored.
-        return Err(Error::terminal(
-            "OTLP gRPC response had status 0 but no message",
-        ));
+        // framing). Without one the batch was neither stored for certain nor
+        // refused, so it stays in the queue.
+        return Err(Error::new("OTLP gRPC response had status 0 but no message"));
     }
     let rejected = parse_grpc_rejected_points(response_data)?;
     if rejected > 0 {
@@ -1486,6 +1493,7 @@ fn grpc_status(headers: &[(String, String)]) -> Result<()> {
     let Some(status) = grpc_status_value(headers) else {
         if let Some(code) = http_status {
             if code != "200" {
+                check_status_text(code)?;
                 let msg = format!("OTLP export returned HTTP {code}");
                 if matches!(code, "429" | "502" | "503" | "504") {
                     return Err(Error::new(msg));
@@ -1498,6 +1506,7 @@ fn grpc_status(headers: &[(String, String)]) -> Result<()> {
     if status == "0" {
         return Ok(());
     }
+    check_status_text(status)?;
     let message = format!("OTLP export returned grpc-status {status}");
     // OTLP retryable gRPC status codes:
     // 1 CANCELLED, 4 DEADLINE_EXCEEDED, 8 RESOURCE_EXHAUSTED,
@@ -1507,6 +1516,14 @@ fn grpc_status(headers: &[(String, String)]) -> Result<()> {
     } else {
         Err(Error::terminal(message))
     }
+}
+
+/// The status is printed, so it must not carry text chosen by the collector.
+fn check_status_text(status: &str) -> Result<()> {
+    if (1..=3).contains(&status.len()) && status.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Ok(());
+    }
+    Err(Error::new("OTLP collector sent an invalid status"))
 }
 
 fn grpc_status_value(headers: &[(String, String)]) -> Option<&str> {
@@ -2093,9 +2110,59 @@ mod tests {
             ("grpc-status".to_string(), "0".to_string()),
         ];
         let err = finish_response(&headers, &[]).unwrap_err();
-        assert!(!err.retryable());
+        assert!(err.retryable());
         assert_eq!(err.rejected(), 0);
         finish_response(&headers, &[0; 5]).unwrap();
+    }
+
+    #[test]
+    fn a_status_with_other_text_is_not_printed() {
+        for name in [":status", "grpc-status"] {
+            for value in ["7\nzvm-agent: forged", "", "1234", "\u{0663}"] {
+                let err = grpc_status(&[(name.to_string(), value.to_string())]).unwrap_err();
+                assert_eq!(err.to_string(), "OTLP collector sent an invalid status");
+            }
+        }
+    }
+
+    /// Answer after 65,535 bytes, while the sender waits for more credit.
+    fn answer_early(status: &'static str) -> Error {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut preface = [0_u8; 24];
+            read_exact(&mut stream, &mut preface, deadline).unwrap();
+            write_frame(&mut stream, 4, 0, 0, &[], deadline).unwrap();
+            let mut received = 0;
+            while received < INITIAL_SEND_WINDOW as usize {
+                let frame = read_frame(&mut stream, deadline).unwrap();
+                if frame.kind == 0 {
+                    received += frame.payload.len();
+                }
+            }
+            let head = literal(":status", "200");
+            write_frame(&mut stream, 1, 0x04, 1, &head, deadline).unwrap();
+            write_frame(&mut stream, 0, 0, 1, &[0; 5], deadline).unwrap();
+            let trailers = literal("grpc-status", status);
+            write_frame(&mut stream, 1, 0x05, 1, &trailers, deadline).unwrap();
+            stream
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        let payload = vec![0_u8; 100_000];
+        let err = exchange(&mut client, "localhost:4317", "http", &[], &payload).unwrap_err();
+        drop(server.join().unwrap());
+        err
+    }
+
+    #[test]
+    fn an_answer_before_the_whole_batch_is_not_a_delivery() {
+        let early = answer_early("0");
+        assert!(early.retryable(), "{early}");
+        assert!(early.to_string().contains("before the whole batch"));
+        let refused = answer_early("7");
+        assert!(!refused.retryable(), "{refused}");
     }
 
     #[test]

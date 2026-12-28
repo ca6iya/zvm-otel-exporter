@@ -98,6 +98,10 @@ def _handler_class(
     return Handler
 
 
+# The versions this server writes. A range that asks for another one is skipped.
+_VERSIONS = {"application/openmetrics-text": "1.0.0", "text/plain": "0.0.4"}
+
+
 def _select_openmetrics(accept: str, metrics_format: str) -> bool:
     default_openmetrics = metrics_format == "openmetrics"
     if not accept or not accept.strip():
@@ -111,6 +115,7 @@ def _select_openmetrics(accept: str, metrics_format: str) -> bool:
             continue
         media_type = parts[0].lower()
         quality = 1.0
+        version = None
         for param in parts[1:]:
             key, sep, val = param.partition("=")
             if sep and key.strip().lower() == "q":
@@ -119,6 +124,10 @@ def _select_openmetrics(accept: str, metrics_format: str) -> bool:
                 except ValueError:
                     parsed = 0.0
                 quality = parsed if 0.0 <= parsed <= 1.0 else 0.0
+            elif sep and key.strip().lower() == "version":
+                version = val.strip().strip('"')
+        if version is not None and version != _VERSIONS.get(media_type, version):
+            continue
         if media_type == "application/openmetrics-text":
             openmetrics_q = quality if openmetrics_q is None else max(openmetrics_q, quality)
         elif media_type in ("text/plain", "text/*", "*/*"):
@@ -130,4 +139,6 @@ def _select_openmetrics(accept: str, metrics_format: str) -> bool:
         if plain_q is not None and plain_q > openmetrics_q:
             return False
         return True
+    if plain.get("text/plain", plain.get("text/*", 0.0)) > 0.0:
+        return False
     return default_openmetrics

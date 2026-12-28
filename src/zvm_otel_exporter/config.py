@@ -444,7 +444,7 @@ def _apply_file(config: Config, path: Path) -> Config:
             port=int(server["port"]),
             metrics_format=str(server.get("metrics_format") or "prometheus"),
         ),
-        max_series=int(loaded["max_series"])
+        max_series=_whole_number(loaded["max_series"], "max_series")
         if loaded.get("max_series") is not None
         else config.max_series,
         scrape_interval=float(scrape),
@@ -676,7 +676,7 @@ def _apply_env(config: Config, env: Mapping[str, str]) -> Config:
         log_level = env["ZVM_EXPORTER_LOG_LEVEL"].upper()
     max_series = config.max_series
     if "ZVM_EXPORTER_MAX_SERIES" in env:
-        max_series = int(env["ZVM_EXPORTER_MAX_SERIES"])
+        max_series = _whole_number(env["ZVM_EXPORTER_MAX_SERIES"], "ZVM_EXPORTER_MAX_SERIES")
     identity = config.identity
     identity_updates: dict[str, Any] = {}
     env_identity = {
@@ -1048,6 +1048,13 @@ def _config_bool(value: object, name: str) -> bool:
     if isinstance(value, str):
         return _bool_value(value, name)
     raise ConfigError(f"{name} must be true or false")
+
+
+def _whole_number(value: Any, name: str) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ConfigError(f"{name} must be a whole number") from None
 
 
 def _bool_value(value: str, name: str) -> bool:
