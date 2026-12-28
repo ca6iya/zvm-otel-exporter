@@ -9,17 +9,26 @@ import logging
 import os
 import threading
 import time
+from dataclasses import replace
 
 from zvm_otel_exporter.batch import ExporterStats
 from zvm_otel_exporter.collector import Collector
-from zvm_otel_exporter.config import Config, load_config
+from zvm_otel_exporter.config import Config, ConfigError, load_config, validate_otlp
 from zvm_otel_exporter.events import emit_log_records
 from zvm_otel_exporter.feilong import FeilongClient
-from zvm_otel_exporter.otel import SnapshotStore, _shutdown_quiet, start_logs, start_otel
+from zvm_otel_exporter.otel import (
+    SnapshotStore,
+    _shutdown_quiet,
+    read_ca_bundle,
+    start_logs,
+    start_otel,
+)
 from zvm_otel_exporter.prometheus import render_prometheus
 from zvm_otel_exporter.server import ExporterHTTPServer, serve
 
 log = logging.getLogger(__name__)
+
+_RESTART_ONLY = ("endpoint", "protocol", "insecure")
 
 
 class ExporterApp:
@@ -78,7 +87,11 @@ class ExporterApp:
             self.stop.wait(0.2)
 
     def reload_config(self) -> None:
-        """Re-read OTLP headers, timeout, and CA without touching the queue."""
+        """Re-read OTLP headers, timeout, and CA without touching the queue.
+
+        The collector address and its transport stay as they were at startup,
+        so queued batches and tokens never move to another host on SIGHUP.
+        """
 
         path = self._config_path()
         if not path:
@@ -87,25 +100,40 @@ class ExporterApp:
         metric = None
         logs = None
         try:
-            loaded = load_config(self._args)
+            loaded = load_config(self._args).otlp
+            active = self._otel is not None or self._logs is not None
+            errors = validate_otlp(loaded) if active else []
+            if errors:
+                raise ConfigError("; ".join(errors))
+            started = self.config.otlp
+            fixed = {name: getattr(started, name) for name in _RESTART_ONLY}
+            changed = [name for name in _RESTART_ONLY if getattr(loaded, name) != fixed[name]]
+            otlp = replace(loaded, **fixed)
+            # One read, so a CA file replaced right now cannot give the two
+            # exporters different trust roots.
+            ca = read_ca_bundle(otlp) if active else None
             if self._otel is not None:
-                metric = self._otel.prepare(loaded.otlp)
+                metric = self._otel.prepare(otlp, ca)
             if self._logs is not None:
-                logs = self._logs.prepare(loaded.otlp)
+                logs = self._logs.prepare(otlp, ca)
         except Exception as exc:
             _shutdown_quiet(metric)
             _shutdown_quiet(logs)
-            log.error("config reload failed for %s (%s)", path, type(exc).__name__)
+            line = getattr(exc, "line", None) if isinstance(exc, ConfigError) else None
+            where = f"{path} at line {line}" if line is not None else path
+            log.error("config reload failed for %s (%s)", where, type(exc).__name__)
             return
+        if changed and self._otel is not None:
+            log.warning("restart to apply the new OTLP %s", ", ".join(changed))
         if self._otel is not None:
-            self._otel.install(metric, loaded.otlp)
+            self._otel.install(metric, otlp)
         if self._logs is not None:
-            self._logs.install(logs, loaded.otlp)
+            self._logs.install(logs, otlp)
         log.info(
             "reloaded OTLP config timeout=%s headers=%s ca=%s",
-            loaded.otlp.timeout,
-            len(loaded.otlp.headers),
-            "set" if loaded.otlp.ca_file else "unset",
+            otlp.timeout,
+            len(otlp.headers),
+            "set" if otlp.ca_file else "unset",
         )
 
     def _config_path(self) -> str | None:

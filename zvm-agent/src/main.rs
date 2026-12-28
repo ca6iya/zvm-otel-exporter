@@ -162,6 +162,7 @@ fn run(args: Vec<String>) -> Result<()> {
             "--replay replaces --monitor-file and --monitor-frames",
         ));
     }
+    let replaying = replay.is_some();
     if let Some(path) = replay {
         paths.monitor_frames = Some(path.into());
     }
@@ -170,12 +171,10 @@ fn run(args: Vec<String>) -> Result<()> {
             "pass either --monitor-file or --monitor-frames, not both",
         ));
     }
-    if let Some(path) = &ca_file {
-        if !Path::new(path).is_file() {
-            return Err(Error::new(format!("CA bundle not found: {path}")));
-        }
-        otlp::validate_ca_bundle(path)?;
-    }
+    let ca = match &ca_file {
+        Some(path) => Some(otlp::CaBundle::load(path)?),
+        None => None,
+    };
     if export.queue_size == 0 || export.queue_size > 1024 {
         return Err(Error::new("--queue-size must be from 1 to 1024"));
     }
@@ -194,12 +193,13 @@ fn run(args: Vec<String>) -> Result<()> {
         temporality,
         domains,
         headers,
-        ca_file,
+        ca,
         timeout: export.post_timeout,
     };
     if let Some(path) = &config_path {
         let overlay = config::load_file(Path::new(path), &live)?;
-        if overlay.flush_interval_set && !once {
+        // A replay runs once unless --interval asks for more.
+        if overlay.flush_interval_set && !once && !replaying {
             interval = Some(overlay.settings.flush_interval);
         }
         live = overlay.settings;
@@ -465,7 +465,7 @@ fn reload_config(
             }
             if overlay.settings.endpoint != live.endpoint
                 || overlay.settings.headers != live.headers
-                || overlay.settings.ca_file != live.ca_file
+                || overlay.settings.ca != live.ca
             {
                 backoff.reset();
                 *next_export = Instant::now();
@@ -570,7 +570,7 @@ request is sent, so the token is not stored in the config file. The same keys
 in --config are header.Name, ca_file, and timeout_ms.
 
 --replay FILE reads a binary capture and runs one export unless --interval is
-set. --generate-frames FILE writes a deterministic capture of every decoded
+set; flush_interval_ms in --config does not repeat it. --generate-frames FILE writes a deterministic capture of every decoded
 domain. --seed selects that capture and defaults to 1. --replay does not open
 /dev/monreader.
 

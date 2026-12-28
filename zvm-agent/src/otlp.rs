@@ -11,6 +11,7 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
@@ -142,7 +143,7 @@ pub struct ExportTarget {
     pub endpoint: String,
     pub timeout: Duration,
     pub headers: Vec<Header>,
-    pub ca_file: Option<String>,
+    pub ca: Option<CaBundle>,
 }
 
 pub fn metrics_json(snapshot: &Snapshot, now_ns: u64, temporality: Temporality) -> String {
@@ -185,7 +186,7 @@ pub fn post_metrics(endpoint: &str, body: &str, timeout: Duration) -> Result<()>
             endpoint: endpoint.to_string(),
             timeout,
             headers: Vec::new(),
-            ca_file: None,
+            ca: None,
         },
         body,
     )
@@ -206,7 +207,7 @@ pub fn post_export(target: &ExportTarget, body: &str) -> Result<()> {
     let mut stream = DeadlineStream::new(raw, deadline);
     let request = request_bytes(&url, body, &headers);
     if url.https {
-        let mut tls = tls_wrap(&url.host, stream, target.ca_file.as_deref())?;
+        let mut tls = tls_wrap(&url.host, stream, target.ca.as_ref())?;
         tls.write_all(&request).map_err(map_write_error(true))?;
         let response = read_response(&mut tls)?;
         return accept_response(&response);
@@ -263,26 +264,57 @@ impl Write for DeadlineStream {
 
 const WRITE_CHUNK: usize = 16 * 1024;
 
-pub fn validate_ca_bundle(path: &str) -> Result<()> {
-    let pem = std::fs::read_to_string(path)
-        .map_err(|_| Error::new(format!("cannot read CA bundle {path}")))?;
-    if pem.len() > 1024 * 1024 {
-        return Err(Error::new(format!("CA bundle {path} is too large")));
+const CA_CAP: u64 = 1024 * 1024;
+const CA_MAX_CERTS: usize = 64;
+
+/// The certificates of a CA file, read and checked once. Exports use this
+/// copy, so replacing the file has no effect until a reload accepts it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaBundle {
+    pub path: String,
+    certs: Arc<Vec<String>>,
+}
+
+impl CaBundle {
+    pub fn load(path: &str) -> Result<Self> {
+        let unreadable = || Error::new(format!("cannot read CA bundle {path}"));
+        // Opening a FIFO would block, so only a regular file is opened.
+        if !std::path::Path::new(path).is_file() {
+            return Err(Error::new(format!("CA bundle not found: {path}")));
+        }
+        let file = std::fs::File::open(path).map_err(|_| unreadable())?;
+        let mut pem = Vec::new();
+        file.take(CA_CAP + 1)
+            .read_to_end(&mut pem)
+            .map_err(|_| unreadable())?;
+        if pem.len() as u64 > CA_CAP {
+            return Err(Error::new(format!("CA bundle {path} is too large")));
+        }
+        let certs = pem_certificates(&String::from_utf8_lossy(&pem));
+        if certs.len() > CA_MAX_CERTS {
+            return Err(Error::new(format!(
+                "CA bundle {path} has too many certificates"
+            )));
+        }
+        let bundle = Self {
+            path: path.to_string(),
+            certs: Arc::new(certs),
+        };
+        if bundle.certs.is_empty() || bundle.certificates().is_err() {
+            return Err(Error::new(format!("CA bundle {path} is not valid PEM")));
+        }
+        Ok(bundle)
     }
-    let certs = pem_certificates(&pem);
-    if certs.is_empty() {
-        return Err(Error::new(format!("CA bundle {path} is not valid PEM")));
+
+    fn certificates(&self) -> Result<Vec<native_tls::Certificate>> {
+        self.certs
+            .iter()
+            .map(|cert| {
+                native_tls::Certificate::from_pem(cert.as_bytes())
+                    .map_err(|_| Error::new("CA bundle is not valid PEM"))
+            })
+            .collect()
     }
-    if certs.len() > 64 {
-        return Err(Error::new(format!(
-            "CA bundle {path} has too many certificates"
-        )));
-    }
-    for cert in certs {
-        native_tls::Certificate::from_pem(cert.as_bytes())
-            .map_err(|_| Error::new(format!("CA bundle {path} is not valid PEM")))?;
-    }
-    Ok(())
 }
 
 fn map_write_error(https: bool) -> impl Fn(std::io::Error) -> Error {
@@ -346,26 +378,12 @@ fn request_bytes(url: &HttpUrl, body: &str, headers: &[(String, String)]) -> Vec
 fn tls_wrap<S: Read + Write>(
     host: &str,
     stream: S,
-    ca_file: Option<&str>,
+    ca: Option<&CaBundle>,
 ) -> Result<native_tls::TlsStream<S>> {
     let mut builder = native_tls::TlsConnector::builder();
-    if let Some(path) = ca_file {
-        let pem = std::fs::read_to_string(path)
-            .map_err(|_| Error::new(format!("cannot read CA bundle {path}")))?;
-        let mut added = 0_usize;
-        for block in pem_certificates(&pem) {
-            let cert = native_tls::Certificate::from_pem(block.as_bytes())
-                .map_err(|_| Error::new(format!("CA bundle {path} is not valid PEM")))?;
+    if let Some(ca) = ca {
+        for cert in ca.certificates()? {
             builder.add_root_certificate(cert);
-            added += 1;
-            if added > 64 {
-                return Err(Error::new(format!(
-                    "CA bundle {path} has too many certificates"
-                )));
-            }
-        }
-        if added == 0 {
-            return Err(Error::new(format!("CA bundle {path} has no certificates")));
         }
     }
     let connector = builder
@@ -828,7 +846,7 @@ mod tests {
                 endpoint: format!("http://127.0.0.1:{port}/v1/metrics"),
                 timeout: Duration::from_secs(2),
                 headers: vec![header],
-                ca_file: None,
+                ca: None,
             },
             "{}",
         )
@@ -850,7 +868,7 @@ mod tests {
                 headers: vec![
                     Header::parse("Authorization", "bearer-env:ZVM_AGENT_OTLP_TOKEN").unwrap(),
                 ],
-                ca_file: None,
+                ca: None,
             },
             "{}",
         )
@@ -944,6 +962,9 @@ mod tests {
             }
         });
 
+        let ca = CaBundle::load(cert.to_str().unwrap()).unwrap();
+        // The export must use the copy, not whatever the file holds by now.
+        std::fs::write(&cert, "not a certificate").unwrap();
         std::env::set_var("ZVM_AGENT_OTLP_TOKEN", "unit-test-token");
         post_export(
             &ExportTarget {
@@ -952,7 +973,7 @@ mod tests {
                 headers: vec![
                     Header::parse("Authorization", "bearer-env:ZVM_AGENT_OTLP_TOKEN").unwrap(),
                 ],
-                ca_file: Some(cert.to_string_lossy().into_owned()),
+                ca: Some(ca),
             },
             "{}",
         )
@@ -965,7 +986,7 @@ mod tests {
                 endpoint: format!("https://localhost:{port}/v1/metrics"),
                 timeout: Duration::from_secs(3),
                 headers: Vec::new(),
-                ca_file: None,
+                ca: None,
             },
             "{}",
         );
@@ -1005,13 +1026,17 @@ mod tests {
         let pem = std::fs::read_to_string(&cert).unwrap();
         let sixty_five = dir.join("sixty-five.pem");
         std::fs::write(&sixty_five, pem.repeat(65)).unwrap();
-        let err = validate_ca_bundle(sixty_five.to_str().unwrap()).unwrap_err();
+        let err = CaBundle::load(sixty_five.to_str().unwrap()).unwrap_err();
         assert!(err.to_string().contains("too many certificates"), "{err}");
+        std::fs::write(&sixty_five, vec![b'x'; CA_CAP as usize + 1]).unwrap();
+        let err = CaBundle::load(sixty_five.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn bracketed_ipv6_endpoints_and_blank_env_tokens_are_handled() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let http = parse_http("http://[::1]:4318/v1/metrics").unwrap();
         assert_eq!(http.host, "::1");
         assert_eq!(http.port, 4318);
@@ -1046,7 +1071,7 @@ mod tests {
                 endpoint: format!("https://127.0.0.1:{port}/v1/metrics"),
                 timeout: Duration::from_millis(200),
                 headers: Vec::new(),
-                ca_file: None,
+                ca: None,
             },
             "{}",
         )

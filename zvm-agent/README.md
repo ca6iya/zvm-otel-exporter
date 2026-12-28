@@ -47,7 +47,7 @@ cargo run --manifest-path zvm-agent/Cargo.toml -- --interval 10 \
   --otlp-endpoint http://127.0.0.1:4318
 ```
 
-`--otlp-endpoint` is `http://` only. Put TLS and tokens on the collector in front of Grafana or Dynatrace. With no endpoint, the process prints one OTLP JSON document and exits.
+`--otlp-endpoint` accepts `http://` and `https://`. Header values cross the network in clear text on `http://`, so use `https://` for a token unless the collector is on this host. With no endpoint, the process prints one OTLP JSON document and exits.
 
 `--sysinfo` defaults to `/proc/sysinfo`. A missing file is skipped. `VM00` is the hypervisor closest to this Linux. `VM00 Name` becomes `zvm.exporter.guest` and `VM00 Control Program` becomes `zvm.hypervisor`. A higher VM level is an outer hypervisor, not this guest. The userid is not copied into `zvm.system.name`. Pass `--system-name` and `--host-name` when those are known. `--guest-name` overrides the userid from sysinfo.
 
@@ -63,9 +63,9 @@ The monitor fixture is one `USERID MICROSECONDS` pair per line. `#` starts a com
 
 `--config` is a `key = value` file. `SIGHUP` reads it again and applies `endpoint`, `batch_size`, `flush_interval_ms`, `temporality`, `domains`, `timeout_ms`, `ca_file`, and `header.Name` together. A file that does not parse leaves the previous settings in place. Batches already in the queue stay there, including when the new batch size is smaller, and `/healthz` is not restarted. A POST that has started keeps the headers and timeout copied at its start. See `fixtures/reload.conf`.
 
-`header.Authorization = bearer-env:ZVM_AGENT_OTLP_TOKEN` reads that variable when the request is sent. `env:NAME` sends the variable as the whole value. `headers =` with an empty value clears the list. `ca_file` is a PEM bundle for `https://` endpoints. With no bundle, the process uses the system trust store. `timeout_ms` is the per-request budget.
+`header.Authorization = bearer-env:ZVM_AGENT_OTLP_TOKEN` reads that variable when the request is sent. `env:NAME` sends the variable as the whole value. `headers =` with an empty value clears the list. `ca_file` is a PEM bundle for `https://` endpoints. With no bundle, the process uses the system trust store. The bundle is read at startup and on `SIGHUP`, so replacing the file has no effect before a reload. A header line cannot contain `#`; put such a value in a variable. A reload that moves the endpoint from `https://` to `http://` is refused unless the file also lists the headers or clears them. `timeout_ms` is the per-request budget.
 
-`--replay FILE` reads a binary capture of synthetic frames and exports one snapshot unless `--interval` is set. `--generate-frames FILE` writes a deterministic capture of the system, processor, storage, user, and DASD domains. `--seed` defaults to 1. Neither command opens `/dev/monreader`.
+`--replay FILE` reads a binary capture of synthetic frames and exports one snapshot unless `--interval` is set; `flush_interval_ms` in `--config` does not repeat it. `--generate-frames FILE` writes a deterministic capture of the system, processor, storage, user, and DASD domains. `--seed` defaults to 1. Neither command opens `/dev/monreader`.
 
 OTLP batches are kept in a bounded queue (`--queue-size`, default 8). A full queue drops the oldest batch. A collector that resets or refuses the connection is retried with exponential backoff (`--backoff-initial-ms`, `--backoff-max-ms`). `SIGTERM` and `SIGINT` flush the queue before exit (`--flush-timeout`, default 10 seconds). A batch the collector refuses for good (for example HTTP 401), or stores only in part, is not retried; the reason is printed. Samples that could not be delivered are counted and the one-shot path exits non-zero.
 

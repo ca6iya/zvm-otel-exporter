@@ -39,7 +39,14 @@ _FALSE = {"0", "false", "no", "off"}
 
 
 class ConfigError(Exception):
-    """The configuration is missing or contradictory."""
+    """The configuration is missing or contradictory.
+
+    ``line`` is set when the file could not be parsed. It is safe to log.
+    """
+
+    def __init__(self, message: str, line: int | None = None) -> None:
+        super().__init__(message)
+        self.line = line
 
 
 @dataclass
@@ -297,7 +304,8 @@ def _apply_file(config: Config, path: Path) -> Config:
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         if mark is not None:
-            raise ConfigError(f"could not parse {path} at line {mark.line + 1}") from None
+            line = mark.line + 1
+            raise ConfigError(f"could not parse {path} at line {line}", line=line) from None
         raise ConfigError(f"could not parse {path}") from None
     if loaded is None:
         return config
@@ -806,20 +814,12 @@ def _apply_args(config: Config, args: Any) -> Config:
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 
 
-def require_ca_bundle(path: str) -> None:
-    """Reject a CA path that is missing or not a PEM bundle.
-
-    The message names the path and the failure. It does not include file bytes.
-    """
-
-    errors = _ca_errors(path)
-    if errors:
-        raise ConfigError(errors[0])
-
-
 def _ca_errors(path: str) -> list[str]:
+    """Reject a CA path that is missing or not a PEM bundle, without its bytes."""
+
     bundle = Path(path)
-    if not bundle.is_file():
+    # Path.is_file raises for a name that is too long; this returns False.
+    if not os.path.isfile(path):
         return [f"OTLP CA file not found: {path}"]
     try:
         if bundle.stat().st_size > 1024 * 1024:
@@ -874,14 +874,8 @@ def validate_otlp(otlp: OtlpConfig) -> list[str]:
         errors.append("OTLP endpoint is required when the OTLP exporter is enabled")
     elif any(char.isspace() or ord(char) < 0x20 for char in endpoint):
         errors.append("OTLP endpoint must not contain whitespace")
-    elif "://" in endpoint:
-        parts = urlsplit(endpoint)
-        if parts.scheme not in {"http", "https"} or not parts.netloc or not parts.hostname:
-            errors.append("OTLP endpoint must be an http or https URL or host:port")
-        if parts.username or parts.password or "@" in parts.netloc:
-            errors.append("do not put credentials in the OTLP endpoint; set a header instead")
-    elif "@" in endpoint or endpoint.startswith("/"):
-        errors.append("do not put credentials in the OTLP endpoint; set a header instead")
+    else:
+        errors.extend(_endpoint_errors(endpoint))
     if otlp.protocol not in {"grpc", "http"}:
         errors.append("OTLP protocol must be grpc or http")
     if otlp.timeout <= 0:
@@ -889,6 +883,26 @@ def validate_otlp(otlp: OtlpConfig) -> list[str]:
     if otlp.ca_file:
         errors.extend(_ca_errors(otlp.ca_file))
     errors.extend(_header_errors(otlp.headers))
+    return errors
+
+
+def _endpoint_errors(endpoint: str) -> list[str]:
+    credentials = "do not put credentials in the OTLP endpoint; set a header instead"
+    has_scheme = "://" in endpoint
+    if not has_scheme and ("@" in endpoint or endpoint.startswith("/")):
+        return [credentials]
+    try:
+        parts = urlsplit(endpoint if has_scheme else f"http://{endpoint}")
+        if has_scheme:
+            _ = parts.port
+    except ValueError:
+        # The ValueError text can repeat the endpoint, so it is left out.
+        return ["OTLP endpoint has an invalid host or port"]
+    errors: list[str] = []
+    if parts.scheme not in {"http", "https"} or not parts.netloc or not parts.hostname:
+        errors.append("OTLP endpoint must be an http or https URL or host:port")
+    if parts.username or parts.password or "@" in parts.netloc:
+        errors.append(credentials)
     return errors
 
 
