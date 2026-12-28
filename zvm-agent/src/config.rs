@@ -133,7 +133,7 @@ pub fn parse_overlay(current: &AgentSettings, text: &str) -> Result<Overlay> {
             }
             _ => {
                 return Err(Error::new(format!(
-                    "config line {}: unknown key {key}",
+                    "config line {}: unknown key",
                     line_no + 1
                 )));
             }
@@ -366,5 +366,11 @@ header.X-Scope = after
         let cleared = parse_overlay(&overlay.settings, "headers =\n").unwrap();
         assert!(cleared.settings.headers.is_empty());
         assert_eq!(ring.len(), 1);
+    }
+
+    #[test]
+    fn unknown_key_error_does_not_echo_source_line() {
+        let err = parse_overlay(&base(), "Bearer secret-token-value = 1\n").unwrap_err();
+        assert!(!err.to_string().contains("secret-token-value"));
     }
 }

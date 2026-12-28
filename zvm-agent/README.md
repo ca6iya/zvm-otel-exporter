@@ -67,7 +67,7 @@ The monitor fixture is one `USERID MICROSECONDS` pair per line. `#` starts a com
 
 `--replay FILE` reads a binary capture of synthetic frames and exports one snapshot unless `--interval` is set. `--generate-frames FILE` writes a deterministic capture of the system, processor, storage, user, and DASD domains. `--seed` defaults to 1. Neither command opens `/dev/monreader`.
 
-OTLP batches are kept in a bounded queue (`--queue-size`, default 8). A full queue drops the oldest batch. A collector that resets or refuses the connection is retried with exponential backoff (`--backoff-initial-ms`, `--backoff-max-ms`). `SIGTERM` and `SIGINT` flush the queue before exit (`--flush-timeout`, default 10 seconds). Samples that could not be delivered are counted and the one-shot path exits non-zero.
+OTLP batches are kept in a bounded queue (`--queue-size`, default 8). A full queue drops the oldest batch. A collector that resets or refuses the connection is retried with exponential backoff (`--backoff-initial-ms`, `--backoff-max-ms`). `SIGTERM` and `SIGINT` flush the queue before exit (`--flush-timeout`, default 10 seconds). A batch the collector refuses for good (for example HTTP 401), or stores only in part, is not retried; the reason is printed. Samples that could not be delivered are counted and the one-shot path exits non-zero.
 
 `--health-addr HOST:PORT` serves `GET /healthz` (`ok`) and `GET /metrics` with `zvm_exporter_scrape_duration_seconds`, `zvm_exporter_samples_exported_total`, `zvm_exporter_samples_dropped_total`, and `zvm_exporter_buffer_depth`. The listener is off unless the flag is set.
 

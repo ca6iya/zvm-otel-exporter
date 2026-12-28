@@ -62,9 +62,9 @@ def decode_frames(data: bytes) -> Decode:
             continue
         if version == 1:
             if remaining < FRAME_LEN:
-                if not in_junk:
-                    parsed.skipped += 1
-                break
+                parsed.skipped, in_junk = _note(parsed.skipped, in_junk)
+                index += 1
+                continue
             frame = data[index : index + FRAME_LEN]
             length = int.from_bytes(frame[0:2], "big")
             if length == FRAME_LEN and frame[4] == 1 and frame[5] == 1:

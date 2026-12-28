@@ -198,40 +198,70 @@ pub fn post_export(target: &ExportTarget, body: &str) -> Result<()> {
     }
     let headers = resolve_headers(&target.headers)?;
     let url = parse_http(&target.endpoint)?;
-    let mut stream = connect_timeout(
+    let raw = connect_timeout(
         &url.host,
         url.port,
         deadline.saturating_duration_since(Instant::now()),
     )?;
+    let mut stream = DeadlineStream::new(raw, deadline);
     let request = request_bytes(&url, body, &headers);
     if url.https {
         let mut tls = tls_wrap(&url.host, stream, target.ca_file.as_deref())?;
-        arm_timeout(tls.get_mut(), deadline)?;
         tls.write_all(&request).map_err(map_write_error(true))?;
-        arm_timeout(tls.get_mut(), deadline)?;
-        let response = read_response(&mut tls, deadline)?;
+        let response = read_response(&mut tls)?;
         return accept_response(&response);
     }
-    arm_timeout(&stream, deadline)?;
     stream.write_all(&request).map_err(map_write_error(false))?;
-    arm_timeout(&stream, deadline)?;
-    let response = read_response(&mut stream, deadline)?;
+    let response = read_response(&mut stream)?;
     accept_response(&response)
 }
 
-fn arm_timeout(stream: &TcpStream, deadline: Instant) -> Result<()> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(Error::new("OTLP export timed out"));
-    }
-    stream
-        .set_read_timeout(Some(remaining))
-        .map_err(|_| Error::new("cannot set read timeout"))?;
-    stream
-        .set_write_timeout(Some(remaining))
-        .map_err(|_| Error::new("cannot set write timeout"))?;
-    Ok(())
+pub(crate) struct DeadlineStream {
+    inner: TcpStream,
+    deadline: Instant,
 }
+
+impl DeadlineStream {
+    pub(crate) fn new(inner: TcpStream, deadline: Instant) -> Self {
+        Self { inner, deadline }
+    }
+
+    fn remaining(&self) -> std::io::Result<Duration> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "OTLP export timed out",
+            ));
+        }
+        Ok(remaining)
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.remaining()?;
+        self.inner.set_read_timeout(Some(remaining))?;
+        self.inner.read(buf)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.remaining()?;
+        self.inner.set_write_timeout(Some(remaining))?;
+        let chunk = buf.len().min(WRITE_CHUNK);
+        self.inner.write(&buf[..chunk])
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let remaining = self.remaining()?;
+        self.inner.set_write_timeout(Some(remaining))?;
+        self.inner.flush()
+    }
+}
+
+const WRITE_CHUNK: usize = 16 * 1024;
 
 pub fn validate_ca_bundle(path: &str) -> Result<()> {
     let pem = std::fs::read_to_string(path)
@@ -300,11 +330,11 @@ fn request_bytes(url: &HttpUrl, body: &str, headers: &[(String, String)]) -> Vec
     bytes
 }
 
-fn tls_wrap(
+fn tls_wrap<S: Read + Write>(
     host: &str,
-    tcp: TcpStream,
+    stream: S,
     ca_file: Option<&str>,
-) -> Result<native_tls::TlsStream<TcpStream>> {
+) -> Result<native_tls::TlsStream<S>> {
     let mut builder = native_tls::TlsConnector::builder();
     if let Some(path) = ca_file {
         let pem = std::fs::read_to_string(path)
@@ -329,7 +359,7 @@ fn tls_wrap(
         .build()
         .map_err(|_| Error::new("OTLP TLS configuration is invalid"))?;
     connector
-        .connect(host, tcp)
+        .connect(host, stream)
         .map_err(|_| Error::new("OTLP TLS handshake failed"))
 }
 
@@ -357,14 +387,10 @@ fn pem_certificates(pem: &str) -> Vec<String> {
     certs
 }
 
-fn read_response(stream: &mut dyn Read, deadline: Instant) -> Result<Vec<u8>> {
+fn read_response(stream: &mut dyn Read) -> Result<Vec<u8>> {
     let mut response = Vec::new();
     let mut buf = [0_u8; 1024];
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(Error::new("OTLP export timed out"));
-        }
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -432,6 +458,8 @@ fn rejected_count(body: &str) -> Option<u64> {
     const KEY: &str = "\"rejectedDataPoints\"";
     let rest = body.split_once(KEY)?.1.trim_start();
     let rest = rest.strip_prefix(':')?.trim_start();
+    // OTLP/JSON writes a 64-bit integer as a string; a bare number is also valid.
+    let rest = rest.strip_prefix('"').unwrap_or(rest);
     let digits = rest
         .chars()
         .take_while(|ch| ch.is_ascii_digit())
@@ -675,6 +703,10 @@ mod tests {
     fn partial_success_reports_rejected_points_and_does_not_invent_zero() {
         let body = "HTTP/1.1 200 OK\r\nContent-Length: 48\r\n\r\n{\"partialSuccess\":{\"rejectedDataPoints\":3}}";
         assert_eq!(rejected_data_points(body, false).unwrap(), 3);
+        let quoted = "HTTP/1.1 200 OK\r\n\r\n{\"partialSuccess\":{\"rejectedDataPoints\":\"12\"}}";
+        assert_eq!(rejected_data_points(quoted, false).unwrap(), 12);
+        let cut = "HTTP/1.1 200 OK\r\n\r\n{\"partialSuccess\":{\"rejectedDataPoints\":\"12";
+        assert!(rejected_data_points(cut, true).is_err());
         let zero = "HTTP/1.1 200 OK\r\n\r\n{\"partialSuccess\":{\"rejectedDataPoints\":0}}";
         assert_eq!(rejected_data_points(zero, false).unwrap(), 0);
         let empty = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
