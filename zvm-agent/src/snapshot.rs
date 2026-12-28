@@ -304,6 +304,27 @@ pub fn collect(paths: &Paths) -> Result<Snapshot> {
                 budget.dropped
             );
         }
+    } else if let Some(path) = &paths.monitor_file {
+        if budget.dropped > 0 {
+            eprintln!(
+                "zvm-agent: monitor fixture in {}: cardinality {}",
+                path.display(),
+                budget.dropped
+            );
+        }
+    }
+    if paths.monitor_frames.is_some() || paths.monitor_file.is_some() {
+        points.push(labeled(
+            MONITOR_DECODE,
+            "Synthetic monitor frames that were skipped, truncated, unknown, or disabled.",
+            "{record}",
+            Kind::Gauge,
+            vec![(
+                "zvm.monitor.decode.state".to_string(),
+                "cardinality".to_string(),
+            )],
+            budget.dropped as f64,
+        ));
     }
 
     points.retain(|point| contract::emits(point.name));
@@ -522,7 +543,6 @@ fn push_frame_samples(
         ("truncated", parsed.truncated),
         ("unknown", parsed.unknown),
         ("disabled", disabled),
-        ("cardinality", budget.dropped),
     ] {
         points.push(labeled(
             MONITOR_DECODE,
@@ -1262,5 +1282,40 @@ mod tests {
             })
             .unwrap();
         assert!(dropped.value >= 1.0);
+    }
+
+    #[test]
+    fn text_monitor_fixture_reports_cardinality_drops_without_binary_frames() {
+        let root = std::env::temp_dir().join(format!("zvm-text-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("monitor.txt"), "LINUX1 1000000\nLINUX2 2000000\n").unwrap();
+        let proc_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/proc");
+        let snapshot = collect(&Paths {
+            sysinfo: root.join("missing"),
+            proc_root,
+            hypfs: root.join("missing-hypfs"),
+            monitor_file: Some(root.join("monitor.txt")),
+            monitor_frames: None,
+            domains: monitor::DomainSet::all(),
+            host_name: String::new(),
+            system_name: String::new(),
+            guest_name: String::new(),
+            arch: "s390x".to_string(),
+            max_series: 1,
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&root);
+        let dropped = snapshot
+            .points
+            .iter()
+            .find(|point| {
+                point.name == MONITOR_DECODE
+                    && point.attributes.iter().any(|(key, value)| {
+                        key == "zvm.monitor.decode.state" && value == "cardinality"
+                    })
+            })
+            .expect("missing cardinality decode point for text monitor fixture");
+        assert_eq!(dropped.value, 1.0);
     }
 }

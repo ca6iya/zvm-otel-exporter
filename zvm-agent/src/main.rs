@@ -244,6 +244,12 @@ fn run(args: Vec<String>) -> Result<()> {
     if live.metrics && export.health_addr.is_none() {
         return Err(Error::new("--metrics requires --health-addr"));
     }
+    if let Some(endpoint) = &live.endpoint {
+        otlp::check_endpoint(endpoint)?;
+    }
+    if let Some(ca_file) = &live.ca_file {
+        otlp::validate_ca_bundle(ca_file)?;
+    }
     for header in &live.headers {
         header.validate_source()?;
     }

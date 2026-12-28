@@ -64,11 +64,11 @@ pub fn render_metrics(stats: &Stats) -> String {
 # HELP zvm_exporter_scrape_duration_seconds Seconds spent collecting the latest guest sample.\n\
 # TYPE zvm_exporter_scrape_duration_seconds gauge\n\
 zvm_exporter_scrape_duration_seconds {duration:.6}\n\
-# HELP zvm_exporter_samples_exported_total Samples the OTLP collector accepted.\n\
-# TYPE zvm_exporter_samples_exported_total counter\n\
+# HELP zvm_exporter_samples_exported Samples the OTLP collector accepted.\n\
+# TYPE zvm_exporter_samples_exported counter\n\
 zvm_exporter_samples_exported_total {exported}\n\
-# HELP zvm_exporter_samples_dropped_total Samples dropped because the queue was full or shutdown ran out of time.\n\
-# TYPE zvm_exporter_samples_dropped_total counter\n\
+# HELP zvm_exporter_samples_dropped Samples dropped because the queue was full, the series cap was reached, or shutdown ran out of time.\n\
+# TYPE zvm_exporter_samples_dropped counter\n\
 zvm_exporter_samples_dropped_total {dropped}\n\
 # HELP zvm_exporter_buffer_depth Queued OTLP batches waiting for the collector.\n\
 # TYPE zvm_exporter_buffer_depth gauge\n\
@@ -238,7 +238,11 @@ mod tests {
         let metrics = http_get(server.addr, "/metrics");
         assert!(metrics.contains("application/openmetrics-text"));
         assert!(metrics.contains("zvm_exporter_scrape_duration_seconds 0.250000"));
+        assert!(metrics.contains("# HELP zvm_exporter_samples_exported "));
+        assert!(metrics.contains("# TYPE zvm_exporter_samples_exported counter\n"));
         assert!(metrics.contains("zvm_exporter_samples_exported_total 3\n"));
+        assert!(metrics.contains("# HELP zvm_exporter_samples_dropped "));
+        assert!(metrics.contains("# TYPE zvm_exporter_samples_dropped counter\n"));
         assert!(metrics.contains("zvm_exporter_samples_dropped_total 1\n"));
         assert!(metrics.contains("zvm_exporter_buffer_depth 2\n"));
         assert!(metrics.contains("# EOF\n"));
