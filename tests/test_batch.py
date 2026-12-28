@@ -259,6 +259,114 @@ def test_wrapper_retries_a_refusing_exporter() -> None:
     assert sleeps[:2] == pytest.approx([0.01, 0.02])
 
 
+def test_wrapper_snapshots_real_sdk_metrics_data_without_deepcopying_locks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import copy
+
+    from opentelemetry.attributes import BoundedAttributes
+    from opentelemetry.sdk.metrics.export import (
+        AggregationTemporality,
+        Gauge,
+        Metric,
+        MetricsData,
+        NumberDataPoint,
+        ResourceMetrics,
+        ScopeMetrics,
+        Sum,
+    )
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.util.instrumentation import InstrumentationScope
+
+    monkeypatch.delattr(BoundedAttributes, "__deepcopy__", raising=False)
+    resource = Resource.create({"service.name": "zvm-otel-exporter", "zvm.lpar.name": "ZVMLPAR1"})
+    scope = InstrumentationScope("zvm-otel-exporter", "0.2.0", attributes={"scope.attr": "v"})
+    point_attrs = {"zvm.guest.id": "LINUX1"}
+    points = [
+        NumberDataPoint(
+            attributes=point_attrs,
+            start_time_unix_nano=10,
+            time_unix_nano=20,
+            value=1.5,
+        )
+    ]
+    metrics = [
+        Metric(
+            name="zvm.guest.cpu.time",
+            description="Guest CPU seconds",
+            unit="s",
+            data=Sum(
+                data_points=points,
+                aggregation_temporality=AggregationTemporality.CUMULATIVE,
+                is_monotonic=True,
+            ),
+        ),
+        Metric(
+            name="zvm.exporter.up",
+            description="Exporter up",
+            unit="1",
+            data=Gauge(
+                data_points=[
+                    NumberDataPoint(
+                        attributes=BoundedAttributes(attributes={"host.name": "host1"}),
+                        start_time_unix_nano=10,
+                        time_unix_nano=20,
+                        value=1,
+                    )
+                ]
+            ),
+        ),
+    ]
+    payload = MetricsData(
+        resource_metrics=[
+            ResourceMetrics(
+                resource=resource,
+                scope_metrics=[ScopeMetrics(scope=scope, metrics=metrics, schema_url="")],
+                schema_url="",
+            )
+        ]
+    )
+    with pytest.raises(TypeError):
+        copy.deepcopy(payload)
+
+    received: list[MetricsData] = []
+
+    class _CaptureInner:
+        def export(self, metrics_data: MetricsData, timeout_millis: int = 1000, **_kwargs: object):
+            del timeout_millis
+            received.append(metrics_data)
+            return MetricExportResult.SUCCESS
+
+        def shutdown(self, timeout_millis: float = 1000, **_kwargs: object) -> None:
+            del timeout_millis
+
+    exporter = QueuedMetricExporter(
+        _CaptureInner(),
+        capacity=4,
+        initial=0.01,
+        maximum=0.04,
+        timeout_millis=1000,
+    )
+    try:
+        assert exporter.export(payload) == MetricExportResult.SUCCESS
+        point_attrs["zvm.guest.id"] = "MUTATED"
+        points.clear()
+        metrics.clear()
+        assert exporter.force_flush(timeout_millis=2000)
+    finally:
+        exporter.shutdown(timeout_millis=1000)
+
+    assert len(received) == 1
+    sent = received[0]
+    assert sent.resource_metrics[0].resource is resource
+    assert sent.resource_metrics[0].scope_metrics[0].scope is scope
+    sent_metrics = sent.resource_metrics[0].scope_metrics[0].metrics
+    assert len(sent_metrics) == 2
+    sent_point = sent_metrics[0].data.data_points[0]
+    assert dict(sent_point.attributes) == {"zvm.guest.id": "LINUX1"}
+    assert exporter.stats.snapshot()[1:] == (2, 0, 0)
+
+
 def test_healthz_and_internal_metrics() -> None:
     stats = ExporterStats()
     stats.set_scrape_duration(0.25)

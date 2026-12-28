@@ -124,3 +124,9 @@ def test_every_prefix_and_random_separator_keeps_later_records() -> None:
         metrics = project(parsed)
         assert metrics["zvm.monitor.system.cpu.count"] == 8
         assert metrics["zvm.monitor.guest.cpu.time{zvm.guest.id=LINUX1}"] == 1.5
+
+    truncated_v1_then_system = bytes([0, 24, 0xA7, 1]) + system
+    assert len(truncated_v1_then_system) < 24
+    parsed = decode_frames(truncated_v1_then_system)
+    assert parsed.skipped == 1
+    assert project(parsed)["zvm.monitor.system.cpu.count"] == 8

@@ -28,7 +28,13 @@ from opentelemetry.sdk.resources import Resource
 from zvm_otel_exporter import __version__
 from zvm_otel_exporter.batch import ExporterStats, QueuedMetricExporter
 from zvm_otel_exporter.catalog import CATALOG
-from zvm_otel_exporter.config import OtlpConfig, require_ca_bundle, resolve_headers
+from zvm_otel_exporter.config import (
+    ConfigError,
+    OtlpConfig,
+    require_ca_bundle,
+    resolve_headers,
+    validate_otlp,
+)
 from zvm_otel_exporter.models import samples_for_export
 
 log = logging.getLogger(__name__)
@@ -267,6 +273,9 @@ class LiveLogExporter:
 def build_metric_exporter(config: OtlpConfig):
     """OTLP metric client with resolved headers, timeout, and CA bundle."""
 
+    errors = validate_otlp(config)
+    if errors:
+        raise ConfigError("; ".join(errors))
     if config.ca_file:
         require_ca_bundle(config.ca_file)
     headers = _transport_headers(resolve_headers(config.headers), config.protocol)
@@ -293,6 +302,9 @@ def build_metric_exporter(config: OtlpConfig):
 
 
 def build_log_exporter(config: OtlpConfig):
+    errors = validate_otlp(config)
+    if errors:
+        raise ConfigError("; ".join(errors))
     if config.ca_file:
         require_ca_bundle(config.ca_file)
     headers = _transport_headers(resolve_headers(config.headers), config.protocol)
@@ -366,6 +378,17 @@ def _refresh_headers(exporter: object, config: OtlpConfig) -> None:
         preserved.update(headers)
         client._headers = preserved  # type: ignore[union-attr]
         return
+    session = getattr(exporter, "_session", None)
+    session_headers = getattr(session, "headers", None)
+    if session_headers is not None and hasattr(session_headers, "items"):
+        preserved = {
+            key: value
+            for key, value in session_headers.items()
+            if str(key).lower() in {"content-type", "user-agent", "content-encoding"}
+        }
+        session_headers.clear()
+        session_headers.update(preserved)
+        session_headers.update(headers)
     current = getattr(exporter, "_headers", None)
     if isinstance(current, tuple):
         exporter._headers = tuple(headers.items())  # type: ignore[attr-defined]

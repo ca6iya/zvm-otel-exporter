@@ -284,6 +284,8 @@ fn run(args: Vec<String>) -> Result<()> {
                 &mut live,
                 &mut pause,
                 &mut next_scrape,
+                &mut next_export,
+                &mut backoff,
                 &mut paths,
                 &mut ring,
                 &mut unknown_starts,
@@ -340,8 +342,11 @@ fn run(args: Vec<String>) -> Result<()> {
         }
         if let Some(target) = live.export_target() {
             if Instant::now() >= next_export {
-                let failed = send_ready(&mut ring, &target, &stats);
-                if failed {
+                let progress = send_ready(&mut ring, &target, &stats);
+                if progress.exported > 0 {
+                    backoff.reset();
+                }
+                if progress.failed {
                     let delay = backoff.next();
                     next_export = Instant::now() + delay;
                     eprintln!("zvm-agent: OTLP export failed; retrying in {delay:?}");
@@ -375,18 +380,38 @@ fn run(args: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-fn send_ready(ring: &mut Ring, target: &otlp::ExportTarget, stats: &Stats) -> bool {
+/// Print a response that ends a batch without storing all of it. The queue
+/// drops that batch, so this line is the only record of why.
+fn report_rejection(result: Result<()>) -> Result<()> {
+    if let Err(err) = &result {
+        if !err.retryable() {
+            eprintln!("zvm-agent: {err}; not retrying");
+        }
+    }
+    result
+}
+
+fn send_ready(
+    ring: &mut Ring,
+    target: &otlp::ExportTarget,
+    stats: &Stats,
+) -> queue::ExportProgress {
     let deadline = Instant::now() + target.timeout;
     let progress = queue::export_queued(
         ring,
-        |body| otlp::post_export(target, body),
+        |body| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let mut limited = target.clone();
+            limited.timeout = target.timeout.min(remaining);
+            report_rejection(otlp::post_export(&limited, body))
+        },
         signals::stop_requested,
         deadline,
     );
     stats.add_exported(progress.exported);
     stats.add_dropped(progress.dropped);
     stats.set_depth(ring.len() as u64);
-    progress.failed
+    progress
 }
 
 fn flush(
@@ -398,6 +423,7 @@ fn flush(
     strict: bool,
 ) -> Result<()> {
     let deadline = Instant::now() + flush_timeout;
+    let mut undelivered: u64 = 0;
     while !ring.is_empty() && Instant::now() < deadline {
         let slice = target
             .timeout
@@ -414,14 +440,18 @@ fn flush(
                 }
                 let mut limited = target.clone();
                 limited.timeout = target.timeout.min(remaining);
-                otlp::post_export(&limited, body)
+                report_rejection(otlp::post_export(&limited, body))
             },
             || false,
             deadline,
         );
         stats.add_exported(progress.exported);
         stats.add_dropped(progress.dropped);
+        undelivered = undelivered.saturating_add(progress.dropped);
         stats.set_depth(ring.len() as u64);
+        if progress.exported > 0 {
+            backoff.reset();
+        }
         if ring.is_empty() {
             break;
         }
@@ -438,13 +468,13 @@ fn flush(
         thread::sleep(delay);
     }
     let leftover = ring.take_samples();
-    if leftover == 0 {
-        stats.set_depth(0);
-        return Ok(());
-    }
     stats.add_dropped(leftover);
     stats.set_depth(0);
-    let message = format!("OTLP export failed; {leftover} samples were not delivered");
+    undelivered = undelivered.saturating_add(leftover);
+    if undelivered == 0 {
+        return Ok(());
+    }
+    let message = format!("OTLP export failed; {undelivered} samples were not delivered");
     if strict {
         return Err(Error::new(message));
     }
@@ -452,11 +482,14 @@ fn flush(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reload_config(
     config_path: Option<&str>,
     live: &mut AgentSettings,
     pause: &mut Duration,
     next_scrape: &mut Instant,
+    next_export: &mut Instant,
+    backoff: &mut Backoff,
     paths: &mut Paths,
     ring: &mut Ring,
     unknown_starts: &mut snapshot::UnknownStarts,
@@ -477,6 +510,13 @@ fn reload_config(
             }
             if overlay.settings.flush_interval != live.flush_interval {
                 *next_scrape = Instant::now() + overlay.settings.flush_interval;
+            }
+            if overlay.settings.endpoint != live.endpoint
+                || overlay.settings.headers != live.headers
+                || overlay.settings.ca_file != live.ca_file
+            {
+                backoff.reset();
+                *next_export = Instant::now();
             }
             ring.set_capacity(overlay.settings.batch_size);
             *live = overlay.settings;

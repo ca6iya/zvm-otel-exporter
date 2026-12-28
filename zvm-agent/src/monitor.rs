@@ -328,10 +328,9 @@ pub fn parse_frames(bytes: &[u8]) -> FrameParse {
         }
         if version == VERSION {
             if remaining < FRAME_LEN {
-                if !in_junk {
-                    parsed.skipped = parsed.skipped.saturating_add(1);
-                }
-                break;
+                note_junk(&mut parsed.skipped, &mut in_junk);
+                index += 1;
+                continue;
             }
             let frame = match bytes.get(index..index + FRAME_LEN) {
                 Some(frame) => frame,
@@ -892,6 +891,16 @@ mod tests {
                     .any(|item| item.id == "LINUX1" && item.cpu_time_seconds == 1.5),
                 "cut {cut} hid the guest"
             );
+        }
+        let system = encode_system(8, 250_000);
+        for cut in 1..7 {
+            let mut raw = guest[..cut].to_vec();
+            raw.extend_from_slice(&system);
+            assert!(raw.len() < FRAME_LEN);
+            let parsed = parse_frames(&raw);
+            assert_eq!(parsed.skipped, 1, "cut {cut} skipped count");
+            assert_eq!(parsed.systems.len(), 1, "cut {cut} hid the system frame");
+            assert_eq!(parsed.systems[0].cpu_count, 8);
         }
     }
 

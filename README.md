@@ -111,7 +111,7 @@ One process scrapes on an interval and keeps the latest snapshot in memory. `/me
 * The Prometheus registry renders that snapshot when something scrapes `/metrics`. The default listen port is 9110, matching the old exporter.
 * When OTLP is enabled, observable instruments read the same snapshot and a periodic reader exports them. Each export is accepted into a bounded queue (default 8 batches, `otlp.queue_size`). A collector that does not accept a batch stays in the queue and is retried with exponential backoff (`otlp.backoff_initial`, `otlp.backoff_max`). A full queue drops the oldest batch. `SIGTERM` and `SIGINT` flush the queue within the shutdown budget. Batches still queued when that budget expires are dropped and counted on `zvm_exporter_samples_dropped_total`.
 * `/healthz` is a liveness check on the Prometheus port, so it is served only when Prometheus is enabled. It stays up when Feilong is down. `/metrics` also publishes `zvm_exporter_samples_exported_total`, `zvm_exporter_samples_dropped_total`, and `zvm_exporter_buffer_depth`. Scrape duration is the existing `zvm_exporter_scrape_duration_seconds` series.
-* If Feilong cannot be reached, the process stays up, `/metrics`, `/health`, and `/healthz` still answer, `zvm.exporter.up` is 0, and the previous z/VM series stay available with `zvm.exporter.scrape.stale` set to 1.
+* If Feilong cannot be reached, the process stays up, `/metrics`, `/health`, and `/healthz` still answer when Prometheus is enabled, `zvm.exporter.up` is 0, and the previous z/VM series stay available with `zvm.exporter.scrape.stale` set to 1.
 
 Feilong authentication is the admin-token flow. `POST /token` sends the long-lived token from `/etc/zvmsdk/token.dat` in the `X-Admin-Token` header. Feilong returns a session token in `X-Auth-Token`. The exporter caches that session token and exchanges a new one after a single HTTP 401. Set `auth: none` only when the Feilong server has token checks disabled.
 
@@ -357,6 +357,8 @@ These series are the parity path for the 2017 paging, spool, and system CPU metr
 
 There is one series per metric. Volume rows and per-processor `PROC` lines are not labels.
 
+Allocated and used come from CP's `SUMMARY` line. z/VM 7.3 and later abbreviate large counts (`4890K` is 5,007,360 pages, base 1024) and round them. When `SUMMARY` is abbreviated, the exact sums of the extent rows replace it, but only when every extent row is exact, no extent is `SHARED`, and the sums round to `SUMMARY` within one suffix unit. Without a `SUMMARY` line the extent rows are summed, leaving out `SHARED` and `NOT FOUND` extents. These are the rules of Feilong's own `QUERY ALLOC` parser ([feilong#995](https://github.com/openmainframeproject/feilong/pull/995)), so both sources report the same totals.
+
 ## Performance impact
 
 A Prometheus scrape, including many concurrent scrapes, reads the last snapshot. It does not call Feilong and it does not run CP. One background loop collects on `scrape_interval` (default 60 seconds).
@@ -397,11 +399,11 @@ IBM's performance snapshot tells the operator to log on with class E because tha
 
 ### Output assumptions to verify on a real system
 
-The fixtures are the examples in the z/VM 7.3 performance snapshot, plus an older `INDICATE LOAD` layout. Confirm these on the system you run:
+The fixtures are the examples in the z/VM 7.3 performance snapshot, an older `INDICATE LOAD` layout, and one real z/VM 7.4 `QUERY ALLOC PAGE` response. Confirm these on the system you run:
 
-* Volume rows are `volid rdev start end total in-use high percent`, with an optional note such as `DUMP`.
-* When every volume row is an unscaled integer, those rows are summed. On the published examples that sum matches "in use" exactly and is tighter than `SUMMARY`, because CP rounds a large `SUMMARY` with `K` = 1024, `M` = 1024 squared, and `G` = 1024 cubed.
-* If the volume list is missing, or a row is already scaled, `SUMMARY`'s first two numbers are allocated and used. `USABLE` is ignored. It can exclude drained or dump space.
+* Volume rows are `volid rdev start end total in-use high percent`, with an optional note such as `DUMP`, `SHARED`, or `NOT FOUND`. A volume's later extents can omit `volid` and `rdev`.
+* Suffixes are powers of 1024 (`K`, `M`, `G`, `T`, `P`). Allocated and used follow the `SUMMARY` rules under [Paging, spool, and system CPU](#paging-spool-and-system-cpu-vmcp-off-by-default): an exact `SUMMARY` is used as is, and an abbreviated one is replaced by the exact extent sums only under the conditions listed there.
+* The `USABLE` summary line is not used. A volume row whose volid is `USABLE` is an extent.
 * `AVGPROC-nnn% cc` is the system utilization and the processor count. `PROC` lines are not exported.
 * `PAGING-nnnn/SEC` is an instantaneous rate, not a counter.
 
