@@ -9,6 +9,7 @@ scrape snapshot, so Prometheus and OTLP publish the same numbers.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
@@ -26,6 +27,7 @@ from zvm_otel_exporter.batch import ExporterStats, QueuedMetricExporter
 from zvm_otel_exporter.catalog import CATALOG
 from zvm_otel_exporter.config import OtlpConfig
 from zvm_otel_exporter.models import samples_for_export
+from zvm_otel_exporter.transport import OutcomeRecorder, record_grpc, recording_session
 
 
 class SnapshotStore:
@@ -54,8 +56,10 @@ class OtelRuntime:
     exporter: QueuedMetricExporter
 
     def force_flush(self, timeout_millis: int = 10000) -> bool:
+        deadline = time.monotonic() + timeout_millis / 1000
         collected = self.provider.force_flush(timeout_millis=timeout_millis)
-        drained = self.exporter.force_flush(timeout_millis=timeout_millis)
+        remaining = max(0.0, deadline - time.monotonic())
+        drained = self.exporter.force_flush(timeout_millis=remaining * 1000)
         return collected is not False and drained
 
     def shutdown(self) -> None:
@@ -155,6 +159,7 @@ def start_otel(
 ) -> OtelRuntime:
     endpoint = metrics_endpoint(config.endpoint, config.protocol)
     headers = dict(config.headers)
+    recorder = OutcomeRecorder()
     if config.protocol == "grpc":
         insecure = config.insecure or endpoint.startswith("http://")
         inner = GrpcExporter(
@@ -163,6 +168,7 @@ def start_otel(
             headers=headers or None,
             timeout=config.timeout,
         )
+        record_grpc(inner, recorder)
     else:
         from opentelemetry.exporter.otlp.proto.http.metric_exporter import (
             OTLPMetricExporter as HttpExporter,
@@ -172,6 +178,7 @@ def start_otel(
             endpoint=endpoint,
             headers=headers or None,
             timeout=config.timeout,
+            session=recording_session(recorder),
         )
     exporter = QueuedMetricExporter(
         inner,
@@ -180,6 +187,7 @@ def start_otel(
         maximum=config.backoff_max,
         timeout_millis=max(1, int(config.timeout * 1000)),
         stats=stats,
+        recorder=recorder,
     )
     reader = PeriodicExportingMetricReader(
         exporter,

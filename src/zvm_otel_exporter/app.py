@@ -92,11 +92,12 @@ class ExporterApp:
             self._otel.force_flush()
         if self._logs is not None:
             self._logs.force_flush()
+        # Close OTLP first, so the counters below include the last drops.
+        self.shutdown()
         if self.config.prometheus_enabled:
             import sys
 
             sys.stdout.buffer.write(render_prometheus(snapshot, self.stats))
-        self.shutdown()
         return 0 if snapshot.up else 1
 
     def shutdown(self) -> None:

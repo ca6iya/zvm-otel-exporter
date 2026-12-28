@@ -177,6 +177,7 @@ fn run(args: Vec<String>) -> Result<()> {
     let mut next_scrape = Instant::now();
     let mut next_export = Instant::now();
     let mut retrying = false;
+    let mut failure = None;
     loop {
         if signals::stop_requested() {
             break;
@@ -204,7 +205,14 @@ fn run(args: Vec<String>) -> Result<()> {
         if Instant::now() >= next_scrape {
             let began = Instant::now();
             paths.domains = live.domains;
-            let mut snapshot = snapshot::collect(&paths)?;
+            let mut snapshot = match snapshot::collect(&paths) {
+                Ok(snapshot) => snapshot,
+                Err(err) => {
+                    // Batches from earlier scrapes still get their flush.
+                    failure = Some(err);
+                    break;
+                }
+            };
             let elapsed = began.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
             stats.set_scrape_ns(elapsed);
             let now = snapshot::unix_nanos();
@@ -292,7 +300,10 @@ fn run(args: Vec<String>) -> Result<()> {
         )?;
     }
     drop(health_server);
-    Ok(())
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// Print a response that ends a batch without storing all of it. The queue
