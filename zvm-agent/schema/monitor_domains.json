@@ -283,6 +283,22 @@
       "truncated": 0,
       "unknown": 1,
       "expect": "zvm.monitor.system.cpu.count=8 zvm.monitor.system.cpu.utilization=0.25 zvm.monitor.processor.utilization{zvm.processor.id=2}=0.5 zvm.monitor.dispatch.latency.us=1500 zvm.monitor.guest.cpu.time{zvm.guest.id=LINUX1}=1.5"
+    },
+    {
+      "name": "userid-control-padding",
+      "hex": "0018a70101010000000000000016e360411c202020202020",
+      "skipped": 1,
+      "truncated": 0,
+      "unknown": 0,
+      "expect": ""
+    },
+    {
+      "name": "frame-inside-payload",
+      "hex": "001da702120100000011a70210010000000800000003d090ee000000ab",
+      "skipped": 0,
+      "truncated": 0,
+      "unknown": 0,
+      "expect": "zvm.monitor.paging.allocated=4968701904355328 zvm.monitor.paging.used=2251799813935248 zvm.monitor.paging.rate=3992977408 zvm.monitor.paging.utilization=0.4531968021590161"
     }
   ]
 }

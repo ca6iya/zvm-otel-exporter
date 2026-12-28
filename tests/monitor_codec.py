@@ -78,7 +78,7 @@ def decode_frames(data: bytes) -> Decode:
             if length == FRAME_LEN and frame[4] == 1 and frame[5] == 1:
                 in_junk = False
                 guest = _guest(frame)
-                if guest is not None and not _hides_a_frame(data, index, index + FRAME_LEN, False):
+                if guest is not None and not _hides_a_frame(data, index, index + FRAME_LEN):
                     parsed.guests.append(guest)
                     index += FRAME_LEN
                 else:
@@ -103,8 +103,7 @@ def decode_frames(data: bytes) -> Decode:
             parsed.truncated, in_junk = _note(parsed.truncated, in_junk)
             index += 1
             continue
-        past_end_only = (frame[4], frame[5]) not in V2_LENGTHS
-        if _hides_a_frame(data, index, index + length, past_end_only):
+        if _overlaps_later_frames(data, index, index + length):
             parsed.truncated, in_junk = _note(parsed.truncated, in_junk)
             index += 1
             continue
@@ -175,11 +174,25 @@ def _note(counter: int, in_junk: bool) -> tuple[int, bool]:
     return counter, in_junk
 
 
-def _hides_a_frame(data: bytes, start: int, end: int, past_end_only: bool) -> bool:
+def _hides_a_frame(data: bytes, start: int, end: int) -> bool:
     """Whether an intact known frame starts inside start..end."""
 
-    stops = (_known_frame_end(data, at) for at in range(start + 1, end))
-    return any(stop is not None and (not past_end_only or stop > end) for stop in stops)
+    return any(_known_frame_end(data, at) is not None for at in range(start + 1, end))
+
+
+def _overlaps_later_frames(data: bytes, start: int, end: int) -> bool:
+    """Whether frames that start inside start..end lead past end.
+
+    A frame that ends inside is payload that only looks like one.
+    """
+
+    for first in range(start + 1, end):
+        at: int | None = first
+        while at is not None and at < end:
+            at = _known_frame_end(data, at)
+        if at is not None and at > end:
+            return True
+    return False
 
 
 def _known_frame_end(data: bytes, at: int) -> int | None:
@@ -218,7 +231,7 @@ def _guest(frame: bytes) -> tuple[str, float] | None:
 def _userid(frame: bytes, offset: int) -> str | None:
     raw = frame[offset : offset + 8]
     try:
-        text = raw.decode("utf-8").rstrip()
+        text = raw.decode("utf-8").rstrip(" ")
     except UnicodeDecodeError:
         return None
     if _valid_userid(text):

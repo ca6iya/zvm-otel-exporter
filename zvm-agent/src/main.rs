@@ -475,6 +475,10 @@ fn reload_config(
         return;
     };
     match config::load_file(Path::new(path), live) {
+        // Queued batches and cumulative counts belong to the first collector.
+        Ok(overlay) if overlay.settings.endpoint != live.endpoint => {
+            eprintln!("zvm-agent: config reload refused: restart to apply the new endpoint");
+        }
         Ok(overlay) => {
             if overlay.settings.temporality != live.temporality {
                 unknown_starts.reset_delta();
@@ -485,10 +489,7 @@ fn reload_config(
             if overlay.settings.flush_interval != live.flush_interval {
                 *next_scrape = Instant::now() + overlay.settings.flush_interval;
             }
-            if overlay.settings.endpoint != live.endpoint
-                || overlay.settings.headers != live.headers
-                || overlay.settings.ca != live.ca
-            {
+            if overlay.settings.headers != live.headers || overlay.settings.ca != live.ca {
                 backoff.reset();
                 *next_export = Instant::now();
             }
@@ -578,10 +579,11 @@ Neither input reads /dev/monreader. --monreader is rejected.
 
 OTLP batches sit in a bounded queue. A collector that is down is retried
 with exponential backoff. SIGTERM and SIGINT flush that queue before exit.
-SIGHUP reloads --config (endpoint, batch size, flush interval, temporality,
-enabled domains, headers, CA bundle, and timeout) without dropping batches
-already queued and without restarting /healthz. A request that has started
-keeps the headers and timeout it copied at the start. --temporality is
+SIGHUP reloads --config (batch size, flush interval, temporality, enabled
+domains, headers, CA bundle, and timeout) without dropping batches already
+queued and without restarting /healthz. A file with a new endpoint is
+refused as a whole; restart instead. A request that has started keeps the
+headers and timeout it copied at the start. --temporality is
 cumulative or delta. Histograms use explicit buckets. Cumulative is the default.
 
 --otlp-endpoint accepts http:// and https://. https:// verifies the collector
