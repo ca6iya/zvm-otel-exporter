@@ -42,11 +42,12 @@ pub fn post_metrics(endpoint: &str, body: &str, timeout: Duration) -> Result<()>
         return Err(Error::new("OTLP export timed out"));
     }
     let url = parse_http(endpoint)?;
-    let mut stream = connect_timeout(
+    let raw = connect_timeout(
         &url.host,
         url.port,
         deadline.saturating_duration_since(Instant::now()),
     )?;
+    let mut stream = DeadlineStream::new(raw, deadline);
     let request = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}",
         path = url.path,
@@ -55,17 +56,14 @@ pub fn post_metrics(endpoint: &str, body: &str, timeout: Duration) -> Result<()>
         len = body.len(),
         body = body,
     );
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(Error::new("OTLP export timed out"));
-    }
-    stream
-        .set_write_timeout(Some(remaining))
-        .map_err(|_| Error::new("cannot set write timeout"))?;
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|_| Error::new("cannot write OTLP request"))?;
-    let response = read_response(&mut stream, deadline)?;
+    stream.write_all(request.as_bytes()).map_err(|err| {
+        if err.kind() == ErrorKind::TimedOut || err.kind() == ErrorKind::WouldBlock {
+            Error::new("OTLP export timed out")
+        } else {
+            Error::new("cannot write OTLP request")
+        }
+    })?;
+    let response = read_response(&mut stream)?;
     let truncated = response.len() == RESPONSE_CAP as usize;
     let response = String::from_utf8_lossy(&response);
     let status = response.split_whitespace().nth(1).unwrap_or("0");
@@ -83,17 +81,57 @@ pub fn post_metrics(endpoint: &str, body: &str, timeout: Duration) -> Result<()>
     Ok(())
 }
 
-fn read_response(stream: &mut std::net::TcpStream, deadline: Instant) -> Result<Vec<u8>> {
+pub(crate) struct DeadlineStream {
+    inner: TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineStream {
+    pub(crate) fn new(inner: TcpStream, deadline: Instant) -> Self {
+        Self { inner, deadline }
+    }
+
+    fn remaining(&self) -> std::io::Result<Duration> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "OTLP export timed out",
+            ));
+        }
+        Ok(remaining)
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.remaining()?;
+        self.inner.set_read_timeout(Some(remaining))?;
+        self.inner.read(buf)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.remaining()?;
+        self.inner.set_write_timeout(Some(remaining))?;
+        let chunk = buf.len().min(WRITE_CHUNK);
+        self.inner.write(&buf[..chunk])
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let remaining = self.remaining()?;
+        self.inner.set_write_timeout(Some(remaining))?;
+        self.inner.flush()
+    }
+}
+
+const WRITE_CHUNK: usize = 16 * 1024;
+
+fn read_response(stream: &mut dyn Read) -> Result<Vec<u8>> {
     let mut response = Vec::new();
     let mut buf = [0_u8; 1024];
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(Error::new("OTLP export timed out"));
-        }
-        stream
-            .set_read_timeout(Some(remaining))
-            .map_err(|_| Error::new("cannot set read timeout"))?;
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {

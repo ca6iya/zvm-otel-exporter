@@ -231,7 +231,10 @@ fn send_ready(ring: &mut Ring, endpoint: &str, post_timeout: Duration, stats: &S
     let deadline = Instant::now() + post_timeout;
     let progress = queue::export_queued(
         ring,
-        |body| otlp::post_metrics(endpoint, body, post_timeout),
+        |body| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            otlp::post_metrics(endpoint, body, post_timeout.min(remaining))
+        },
         signals::stop_requested,
         deadline,
     );
