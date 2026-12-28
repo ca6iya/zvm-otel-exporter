@@ -451,6 +451,13 @@ fn strip_headers_padding_and_priority(payload: &[u8], flags: u8) -> Result<&[u8]
 
 fn finish_response(headers: &[(String, String)], response_data: &[u8]) -> Result<()> {
     grpc_status(headers)?;
+    if response_data.is_empty() {
+        // An accepted batch gets a message, even if it is empty (5 bytes of
+        // framing). Without one there is no proof that the batch was stored.
+        return Err(Error::terminal(
+            "OTLP gRPC response had status 0 but no message",
+        ));
+    }
     let rejected = parse_grpc_rejected_points(response_data)?;
     if rejected > 0 {
         return Err(Error::partial(rejected));
@@ -1460,10 +1467,12 @@ fn parse_json_str(bytes: &[u8], mut i: usize) -> Option<(String, usize)> {
                 _ => return None,
             }
         } else {
-            let rest = std::str::from_utf8(&bytes[i - 1..]).ok()?;
-            let ch = rest.chars().next()?;
-            out.push(ch);
-            i += ch.len_utf8() - 1;
+            // Copy up to the next quote or escape at once, to stay linear.
+            let start = i - 1;
+            while i < bytes.len() && !matches!(bytes[i], b'"' | b'\\') {
+                i += 1;
+            }
+            out.push_str(std::str::from_utf8(&bytes[start..i]).ok()?);
         }
     }
     None
@@ -2078,6 +2087,31 @@ mod tests {
     }
 
     #[test]
+    fn status_zero_without_a_message_is_not_an_accepted_batch() {
+        let headers = [
+            (":status".to_string(), "200".to_string()),
+            ("grpc-status".to_string(), "0".to_string()),
+        ];
+        let err = finish_response(&headers, &[]).unwrap_err();
+        assert!(!err.retryable());
+        assert_eq!(err.rejected(), 0);
+        finish_response(&headers, &[0; 5]).unwrap();
+    }
+
+    #[test]
+    fn json_strings_parse_in_linear_time_and_keep_their_text() {
+        let Some(JsonVal::Str(text)) = parse_json(r#""a\"é\\ü\u0041€""#) else {
+            panic!("string did not parse");
+        };
+        assert_eq!(text, "a\"é\\üA€");
+        // Quadratic parsing of this document takes minutes.
+        let long = format!("[\"{}\"]", "é".repeat(2_000_000));
+        let started = Instant::now();
+        assert!(parse_json(&long).is_some());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
     fn indexed_status_and_huffman_grpc_status_decode_across_continuation() {
         // Verify RFC 7541 Appendix C.4.1 / C.6.1 Huffman vectors first.
         assert_eq!(
@@ -2222,10 +2256,11 @@ mod tests {
                 }
             }
             assert!(window_updated, "expected client to pause at 65535 window");
-            let mut block = Vec::new();
-            block.extend_from_slice(&literal(":status", "200"));
-            block.extend_from_slice(&literal("grpc-status", "0"));
-            write_frame(&mut stream, 1, 0x05, 1, &block, deadline).unwrap();
+            let headers = literal(":status", "200");
+            write_frame(&mut stream, 1, 0x04, 1, &headers, deadline).unwrap();
+            write_frame(&mut stream, 0, 0x00, 1, &[0; 5], deadline).unwrap();
+            let trailers = literal("grpc-status", "0");
+            write_frame(&mut stream, 1, 0x05, 1, &trailers, deadline).unwrap();
         });
         let mut client = TcpStream::connect(addr).unwrap();
         client

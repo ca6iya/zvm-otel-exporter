@@ -15,7 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 from zvm_otel_exporter import __version__
 from zvm_otel_exporter.app import ExporterApp
 from zvm_otel_exporter.catalog import schema_document
-from zvm_otel_exporter.config import ConfigError, load_config
+from zvm_otel_exporter.config import ConfigError, load_config, resolve_headers
 from zvm_otel_exporter.logging_setup import setup_logging
 
 log = logging.getLogger(__name__)
@@ -179,6 +179,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"configuration error: {exc}", file=sys.stderr)
         return 2
     if args.validate_config:
+        try:
+            # Checks that the variables behind env: and bearer-env: are set.
+            resolve_headers(config.otlp.headers if config.otlp.enabled else {})
+        except ConfigError as exc:
+            print(f"configuration error: {exc}", file=sys.stderr)
+            return 2
         print("configuration ok", file=sys.stderr)
         return 0
     setup_logging(config.log_level, config.secrets())

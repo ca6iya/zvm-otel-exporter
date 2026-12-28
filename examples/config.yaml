@@ -58,8 +58,9 @@ otlp:
   #   Authorization: bearer-file:/etc/zvm-exporter/otlp.token
   headers: {}
 
-# Drop guest, device, and volume series beyond this many samples.
-max_series: 4096
+# Drop guest, device, and volume series beyond this many samples. The default is
+# 4096. Versions before this option refuse a file that sets it.
+# max_series: 4096
 
 collectors:
   host: true

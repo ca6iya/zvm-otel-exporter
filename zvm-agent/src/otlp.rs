@@ -111,6 +111,12 @@ impl Header {
     }
 }
 
+/// Check that every header value can be read now: the variables are set and
+/// the token files are readable. Error text names the source, not the value.
+pub fn check_headers(headers: &[Header]) -> Result<()> {
+    resolve_headers(headers).map(|_| ())
+}
+
 fn valid_header_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > 64 {
@@ -135,6 +141,12 @@ fn check_bearer_path(path: &str) -> Result<()> {
 }
 
 fn read_token_file(path: &str) -> Result<String> {
+    // Opening a FIFO blocks until a writer appears, past any deadline.
+    if !std::path::Path::new(path).is_file() {
+        return Err(Error::new(format!(
+            "OTLP bearer token file could not be read: {path} is not a regular file"
+        )));
+    }
     let file = std::fs::File::open(path)
         .map_err(|_| Error::new(format!("OTLP bearer token file could not be read: {path}")))?;
     let mut bytes = Vec::new();
@@ -612,6 +624,18 @@ pub fn check_endpoint(endpoint: &str) -> Result<()> {
     Ok(())
 }
 
+/// gRPC always calls the MetricsService route, so a path in the endpoint would
+/// be ignored and the data could reach another backend behind a gateway.
+pub fn check_route(endpoint: &str, protocol: Protocol) -> Result<()> {
+    let url = parse_http(endpoint)?;
+    if protocol == Protocol::Grpc && !matches!(url.path.as_str(), "/" | "/v1/metrics") {
+        return Err(Error::new(
+            "OTLP endpoint must not have a path when the protocol is grpc",
+        ));
+    }
+    Ok(())
+}
+
 fn parse_http(endpoint: &str) -> Result<HttpUrl> {
     let (https, rest) = if let Some(rest) = endpoint.strip_prefix("https://") {
         (true, rest)
@@ -955,6 +979,20 @@ mod tests {
         let text = handle.join().unwrap();
         assert!(text.contains("Authorization: Bearer unit-test-token\r\n"));
         assert!(!text.contains("bearer-env:"));
+    }
+
+    #[test]
+    fn grpc_refuses_an_endpoint_path_it_would_ignore() {
+        let routed = "https://gateway.example/tenant-a/otlp";
+        assert!(check_route(routed, Protocol::Http).is_ok());
+        assert!(check_route(routed, Protocol::Grpc).is_err());
+        for plain in [
+            "https://gateway.example",
+            "https://gateway.example:4317/",
+            "http://127.0.0.1:4318/v1/metrics",
+        ] {
+            assert!(check_route(plain, Protocol::Grpc).is_ok(), "{plain}");
+        }
     }
 
     #[test]

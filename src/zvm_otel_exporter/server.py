@@ -103,7 +103,8 @@ def _select_openmetrics(accept: str, metrics_format: str) -> bool:
     if not accept or not accept.strip():
         return default_openmetrics
     openmetrics_q: float | None = None
-    plain_q: float | None = None
+    # The most specific range that covers text/plain decides its quality.
+    plain: dict[str, float] = {}
     for raw_range in accept.split(","):
         parts = [part.strip() for part in raw_range.split(";") if part.strip()]
         if not parts:
@@ -120,8 +121,9 @@ def _select_openmetrics(accept: str, metrics_format: str) -> bool:
                 quality = parsed if 0.0 <= parsed <= 1.0 else 0.0
         if media_type == "application/openmetrics-text":
             openmetrics_q = quality if openmetrics_q is None else max(openmetrics_q, quality)
-        elif media_type in ("text/plain", "*/*"):
-            plain_q = quality if plain_q is None else max(plain_q, quality)
+        elif media_type in ("text/plain", "text/*", "*/*"):
+            plain[media_type] = max(plain.get(media_type, 0.0), quality)
+    plain_q = plain.get("text/plain", plain.get("text/*", plain.get("*/*")))
     if openmetrics_q is not None:
         if openmetrics_q <= 0.0:
             return False

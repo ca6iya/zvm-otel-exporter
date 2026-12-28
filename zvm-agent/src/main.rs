@@ -245,14 +245,12 @@ fn run(args: Vec<String>) -> Result<()> {
         return Err(Error::new("--metrics requires --health-addr"));
     }
     if let Some(endpoint) = &live.endpoint {
-        otlp::check_endpoint(endpoint)?;
+        otlp::check_route(endpoint, live.protocol)?;
     }
     if let Some(ca_file) = &live.ca_file {
         otlp::validate_ca_bundle(ca_file)?;
     }
-    for header in &live.headers {
-        header.validate_source()?;
-    }
+    otlp::check_headers(&live.headers)?;
     if validate_config {
         eprintln!("zvm-agent: configuration ok");
         return Ok(());
@@ -515,6 +513,10 @@ fn reload_config(
         if overlay.settings.metrics && !has_health_addr {
             return Err(Error::new("--metrics requires --health-addr"));
         }
+        if let Some(endpoint) = &overlay.settings.endpoint {
+            otlp::check_route(endpoint, overlay.settings.protocol)?;
+        }
+        otlp::check_headers(&overlay.settings.headers)?;
         Ok(overlay)
     }) {
         Ok(overlay) => {
@@ -648,7 +650,7 @@ max_series, and metrics.
 Extra ids are counted on zvm.monitor.decode with state cardinality and are
 not kept. --metrics serves GET /metrics as OpenMetrics next to /healthz and
 requires --health-addr. --validate-config checks the config syntax, the CA
-bundle, and each bearer-file path, then exits. --dump-schema prints the JSON
+bundle, and that each header variable and bearer-file can be read, then exits. --dump-schema prints the JSON
 metric catalog.
 
 --replay FILE reads a binary capture and runs one export unless --interval is

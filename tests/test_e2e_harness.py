@@ -1,6 +1,10 @@
 # Copyright 2026 z/VM OTel Exporter contributors
 # SPDX-License-Identifier: Apache-2.0
-"""In-process OTLP receivers, token files, reload, and the metric catalog."""
+"""In-process OTLP receivers, token files, reload, and the metric catalog.
+
+``alpha-token``, ``beta-token``, and ``unit-test-token`` are synthetic
+fixtures, not credentials.
+"""
 
 from __future__ import annotations
 
@@ -25,7 +29,7 @@ from zvm_otel_exporter.config import OtlpConfig, resolve_headers
 from zvm_otel_exporter.models import Sample, Snapshot, cap_series
 from zvm_otel_exporter.monitor_frames import synthetic_capture
 from zvm_otel_exporter.otel import SnapshotStore, start_otel
-from zvm_otel_exporter.server import serve
+from zvm_otel_exporter.server import _select_openmetrics, serve
 
 
 def test_dump_schema_and_validate_config(
@@ -83,6 +87,43 @@ def test_dump_schema_and_validate_config(
     err = capsys.readouterr().err
     assert "bearer token file" in err
     assert "unit-test-token" not in err
+
+
+@pytest.mark.parametrize(
+    ("header", "message"),
+    [
+        ("bearer-env:ZVM_TEST_UNSET", "ZVM_TEST_UNSET"),
+        ("bearer-file:/" + "x" * 256, "bearer token file was not found"),
+    ],
+)
+def test_validate_config_checks_the_token_source(
+    header: str, message: str, monkeypatch, tmp_path: Path, capsys
+) -> None:
+    monkeypatch.delenv("ZVM_TEST_UNSET", raising=False)
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "feilong:\n  enabled: false\nvmcp:\n  enabled: true\n"
+        "exporters:\n  otlp: true\notlp:\n  endpoint: https://collector.example:4317\n"
+        f"  headers:\n    Authorization: {header}\n",
+        encoding="utf-8",
+    )
+    assert main(["--config", str(config), "--validate-config"]) == 2
+    err = capsys.readouterr().err
+    assert message in err
+    assert "configuration ok" not in err
+
+
+@pytest.mark.parametrize(
+    ("accept", "openmetrics"),
+    [
+        ("application/openmetrics-text;q=0.8, text/plain;q=0.5, */*;q=1", True),
+        ("*/*;q=1, text/*;q=0.5, application/openmetrics-text;q=0.8", True),
+        ("application/openmetrics-text;q=0.5, */*;q=0.8", False),
+        ("application/openmetrics-text;q=0.5, text/plain;q=0.8, */*;q=0.1", False),
+    ],
+)
+def test_accept_uses_the_most_specific_range(accept: str, openmetrics: bool) -> None:
+    assert _select_openmetrics(accept, "prometheus") is openmetrics
 
 
 def test_http_rereads_a_bearer_file(tmp_path: Path) -> None:

@@ -399,6 +399,44 @@ fn validate_config_and_dump_schema() {
     assert!(err.contains("bearer token file"));
     assert!(!err.contains("unit-test-token"));
 
+    let fifo = dir.join("fifo");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    for (header, expected) in [
+        (
+            "bearer-env:ZVM_AGENT_TEST_UNSET".to_string(),
+            "ZVM_AGENT_TEST_UNSET",
+        ),
+        (
+            format!("bearer-file:{}", fifo.display()),
+            "not a regular file",
+        ),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_zvm-agent"))
+            .env_remove("ZVM_AGENT_TEST_UNSET")
+            .arg("--otlp-header")
+            .arg(format!("Authorization={header}"))
+            .arg("--validate-config")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                panic!("validation of {header} did not end");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(expected), "{err}");
+    }
+
     let bad_endpoint = Command::new(env!("CARGO_BIN_EXE_zvm-agent"))
         .arg("--otlp-endpoint")
         .arg("nonsense")

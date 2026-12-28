@@ -904,9 +904,10 @@ def _file_token(header: str, path: str) -> str:
 def _bearer_file_errors(header: str, path: str) -> list[str]:
     if not path or len(path) > 4096 or any(char in path for char in "\r\n\0"):
         return [f"OTLP header {header} bearer token path is invalid"]
-    bundle = Path(path)
-    if not bundle.is_file():
+    # Path.is_file raises for a name that is too long; this returns False.
+    if not os.path.isfile(path):
         return [f"OTLP header {header} bearer token file was not found"]
+    bundle = Path(path)
     try:
         if bundle.stat().st_size > 4096:
             return [f"OTLP header {header} bearer token file is invalid"]
