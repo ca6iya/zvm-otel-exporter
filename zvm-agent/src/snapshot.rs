@@ -51,6 +51,22 @@ pub struct Snapshot {
     pub dispatch_seconds: Vec<f64>,
 }
 
+impl Snapshot {
+    /// Series dropped during this scrape because `--max-series` was reached.
+    pub fn cardinality_dropped(&self) -> u64 {
+        self.points
+            .iter()
+            .find(|point| {
+                point.name == MONITOR_DECODE
+                    && point.attributes.iter().any(|(key, value)| {
+                        key == "zvm.monitor.decode.state" && value == "cardinality"
+                    })
+            })
+            .map(|point| point.value as u64)
+            .unwrap_or(0)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Paths {
     pub sysinfo: PathBuf,
@@ -313,7 +329,7 @@ pub fn collect(paths: &Paths) -> Result<Snapshot> {
             );
         }
     }
-    if paths.monitor_frames.is_some() || paths.monitor_file.is_some() {
+    if paths.monitor_frames.is_some() || paths.monitor_file.is_some() || budget.dropped > 0 {
         points.push(labeled(
             MONITOR_DECODE,
             "Synthetic monitor frames that were skipped, truncated, unknown, or disabled.",

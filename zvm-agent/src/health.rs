@@ -7,7 +7,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -20,9 +20,18 @@ pub struct Stats {
     exported: AtomicU64,
     dropped: AtomicU64,
     depth: AtomicU64,
+    serve_metrics: AtomicBool,
 }
 
 impl Stats {
+    pub fn set_serve_metrics(&self, enabled: bool) {
+        self.serve_metrics.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn serve_metrics(&self) -> bool {
+        self.serve_metrics.load(Ordering::Relaxed)
+    }
+
     pub fn set_scrape_ns(&self, nanos: u64) {
         self.scrape_ns.store(nanos, Ordering::Relaxed);
     }
@@ -114,11 +123,12 @@ pub fn spawn(addr: &str, stats: Arc<Stats>, metrics: bool) -> Result<HealthServe
     let bound = listener
         .local_addr()
         .map_err(|_| Error::new("cannot read the health listen address"))?;
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    stats.set_serve_metrics(metrics);
+    let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
     let thread = thread::Builder::new()
         .name("health".to_string())
-        .spawn(move || serve_loop(listener, stats, flag, metrics))
+        .spawn(move || serve_loop(listener, stats, flag))
         .map_err(|_| Error::new("cannot start the health server"))?;
     Ok(HealthServer {
         stop,
@@ -127,15 +137,10 @@ pub fn spawn(addr: &str, stats: Arc<Stats>, metrics: bool) -> Result<HealthServe
     })
 }
 
-fn serve_loop(
-    listener: TcpListener,
-    stats: Arc<Stats>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    metrics: bool,
-) {
+fn serve_loop(listener: TcpListener, stats: Arc<Stats>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
-            Ok((stream, _)) => handle(stream, &stats, metrics),
+            Ok((stream, _)) => handle(stream, &stats, stats.serve_metrics()),
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
             }

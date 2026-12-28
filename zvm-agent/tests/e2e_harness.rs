@@ -4,7 +4,7 @@
 //! In-process OTLP receivers for replay, header case, token files, and reload.
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -407,6 +407,102 @@ fn validate_config_and_dump_schema() {
         .unwrap();
     assert!(!bad_endpoint.status.success());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn series_cap_drops_and_metrics_reload_toggle_update_health_endpoint() {
+    let dir = std::env::temp_dir().join(format!("zvm-metrics-reload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let health_probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let health_port = health_probe.local_addr().unwrap().port();
+    drop(health_probe);
+    let config = dir.join("agent.conf");
+    std::fs::write(&config, "max_series = 1\nmetrics = false\n").unwrap();
+    let capture = dir.join("capture.bin");
+    std::fs::write(&capture, monitor::synthetic_capture(1)).unwrap();
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let child = Command::new(env!("CARGO_BIN_EXE_zvm-agent"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--replay")
+        .arg(&capture)
+        .arg("--interval")
+        .arg("1")
+        .arg("--health-addr")
+        .arg(format!("127.0.0.1:{health_port}"))
+        .arg("--proc-root")
+        .arg(manifest.join("fixtures/proc"))
+        .arg("--sysinfo")
+        .arg(dir.join("no-sysinfo"))
+        .arg("--hypfs")
+        .arg(dir.join("no-hypfs"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{health_port}").parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(mut stream) = TcpStream::connect(addr) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.write_all(
+                b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            );
+            let resp = read_http(&mut stream);
+            if resp.contains("200 OK") {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "/healthz did not start");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ =
+        stream.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let before = read_http(&mut stream);
+    assert!(before.contains("404 Not Found"), "before was {before}");
+
+    std::fs::write(&config, "max_series = 1\nmetrics = true\n").unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-HUP", &child.id().to_string()])
+            .status()
+            .expect("kill -HUP must run")
+            .success(),
+        "kill -HUP failed"
+    );
+    let reload_deadline = Instant::now() + Duration::from_secs(5);
+    let mut after = String::new();
+    while Instant::now() < reload_deadline {
+        if let Ok(mut stream) = TcpStream::connect(addr) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.write_all(
+                b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            );
+            after = read_http(&mut stream);
+            if after.contains("200 OK") {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .expect("kill -TERM must run")
+            .success(),
+        "kill -TERM failed"
+    );
+    let _ = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(after.contains("200 OK"), "after was {after}");
+    assert!(
+        !after.contains("zvm_exporter_samples_dropped_total 0\n"),
+        "expected dropped samples > 0 under max_series=1, got:\n{after}"
+    );
 }
 
 fn sample_json() -> String {

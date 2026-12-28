@@ -297,12 +297,15 @@ fn run(args: Vec<String>) -> Result<()> {
                 &mut unknown_starts,
                 &mut dispatch_hist,
                 &mut scrape_hist,
+                &stats,
+                export.health_addr.is_some(),
             );
         }
         if Instant::now() >= next_scrape {
             let began = Instant::now();
             paths.domains = live.domains;
             let mut snapshot = snapshot::collect(&paths)?;
+            stats.add_dropped(snapshot.cardinality_dropped());
             let elapsed = began.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
             stats.set_scrape_ns(elapsed);
             let now = snapshot::unix_nanos();
@@ -501,12 +504,19 @@ fn reload_config(
     unknown_starts: &mut snapshot::UnknownStarts,
     dispatch_hist: &mut Histogram,
     scrape_hist: &mut Histogram,
+    stats: &Stats,
+    has_health_addr: bool,
 ) {
     let Some(path) = config_path else {
         eprintln!("zvm-agent: SIGHUP ignored; pass --config to enable reload");
         return;
     };
-    match config::load_file(Path::new(path), live) {
+    match config::load_file(Path::new(path), live).and_then(|overlay| {
+        if overlay.settings.metrics && !has_health_addr {
+            return Err(Error::new("--metrics requires --health-addr"));
+        }
+        Ok(overlay)
+    }) {
         Ok(overlay) => {
             if overlay.settings.temporality != live.temporality {
                 unknown_starts.reset_delta();
@@ -520,10 +530,12 @@ fn reload_config(
             if overlay.settings.endpoint != live.endpoint
                 || overlay.settings.headers != live.headers
                 || overlay.settings.ca_file != live.ca_file
+                || overlay.settings.protocol != live.protocol
             {
                 backoff.reset();
                 *next_export = Instant::now();
             }
+            stats.set_serve_metrics(overlay.settings.metrics);
             ring.set_capacity(overlay.settings.batch_size);
             *live = overlay.settings;
             *pause = live.flush_interval;
