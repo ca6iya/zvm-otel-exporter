@@ -896,7 +896,7 @@ def _file_token(header: str, path: str) -> str:
     except (OSError, UnicodeError):
         raise ConfigError(f"OTLP header {header} bearer token file could not be read") from None
     token = text.strip()
-    if _header_value_bad(token):
+    if not token or _header_value_bad(f"Bearer {token}"):
         raise ConfigError(f"OTLP header {header} bearer token file is invalid")
     return token
 
@@ -913,7 +913,8 @@ def _bearer_file_errors(header: str, path: str) -> list[str]:
         text = bundle.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return [f"OTLP header {header} bearer token file could not be read"]
-    if _header_value_bad(text.strip()):
+    token = text.strip()
+    if not token or _header_value_bad(f"Bearer {token}"):
         return [f"OTLP header {header} bearer token file is invalid"]
     return []
 

@@ -274,11 +274,47 @@ def test_openmetrics_and_the_series_cap() -> None:
             body = response.read().decode()
             assert response.headers["Content-Type"].startswith("application/openmetrics-text")
         assert body.rstrip().endswith("# EOF")
+        from prometheus_client.openmetrics.parser import text_string_to_metric_families
+
+        families = {family.name: family for family in text_string_to_metric_families(body)}
+        assert "zvm_guest_cpu_time_seconds" in families
+        assert "zvm_exporter_samples_exported" in families
+        assert "zvm_exporter_samples_dropped" in families
+        assert "series cap" in families["zvm_exporter_samples_dropped"].documentation
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/metrics",
+            headers={"Accept": "application/openmetrics-text;q=0, text/plain;version=0.0.4;q=1"},
+        )
+        with urllib.request.urlopen(req, timeout=2) as response:
+            prom_body = response.read().decode()
+            assert response.headers["Content-Type"].startswith("text/plain")
+            assert "series cap" in prom_body
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=2) as response:
             assert response.read() == b"ok\n"
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_bearer_file_validation_includes_bearer_prefix_and_dropped_description(
+    tmp_path: Path,
+) -> None:
+    from zvm_otel_exporter.config import ConfigError, _bearer_file_errors
+
+    over_token = tmp_path / "over-token"
+    over_token.write_text("a" * 4090 + "\n", encoding="utf-8")
+    assert _bearer_file_errors("Authorization", str(over_token))
+    with pytest.raises(ConfigError):
+        resolve_headers({"Authorization": f"bearer-file:{over_token}"})
+
+    valid_token = tmp_path / "valid-token"
+    valid_token.write_text("a" * 4089 + "\n", encoding="utf-8")
+    assert not _bearer_file_errors("Authorization", str(valid_token))
+    assert (
+        len(resolve_headers({"Authorization": f"bearer-file:{valid_token}"})["Authorization"])
+        == 4096
+    )
 
 
 def _runtime(config: OtlpConfig):

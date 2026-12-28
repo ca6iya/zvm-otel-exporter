@@ -59,9 +59,7 @@ def _handler_class(
             path = urlparse(self.path).path
             if path == "/metrics":
                 accept = self.headers.get("Accept", "")
-                openmetrics = metrics_format == "openmetrics" or (
-                    "application/openmetrics-text" in accept
-                )
+                openmetrics = _select_openmetrics(accept, metrics_format)
                 if openmetrics:
                     body = render_openmetrics(store.get(), stats)
                     self._send(200, body, OPENMETRICS_CONTENT_TYPE)
@@ -94,7 +92,40 @@ def _handler_class(
             self.end_headers()
             self.wfile.write(body)
 
-        def log_message(self, fmt: str, *args) -> None:
+        def log_message(self, _format: str, *_args) -> None:
             return
 
     return Handler
+
+
+def _select_openmetrics(accept: str, metrics_format: str) -> bool:
+    default_openmetrics = metrics_format == "openmetrics"
+    if not accept or not accept.strip():
+        return default_openmetrics
+    openmetrics_q: float | None = None
+    plain_q: float | None = None
+    for raw_range in accept.split(","):
+        parts = [part.strip() for part in raw_range.split(";") if part.strip()]
+        if not parts:
+            continue
+        media_type = parts[0].lower()
+        quality = 1.0
+        for param in parts[1:]:
+            key, sep, val = param.partition("=")
+            if sep and key.strip().lower() == "q":
+                try:
+                    parsed = float(val.strip())
+                except ValueError:
+                    parsed = 0.0
+                quality = parsed if 0.0 <= parsed <= 1.0 else 0.0
+        if media_type == "application/openmetrics-text":
+            openmetrics_q = quality if openmetrics_q is None else max(openmetrics_q, quality)
+        elif media_type in ("text/plain", "*/*"):
+            plain_q = quality if plain_q is None else max(plain_q, quality)
+    if openmetrics_q is not None:
+        if openmetrics_q <= 0.0:
+            return False
+        if plain_q is not None and plain_q > openmetrics_q:
+            return False
+        return True
+    return default_openmetrics
