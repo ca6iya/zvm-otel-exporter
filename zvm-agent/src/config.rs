@@ -82,7 +82,7 @@ pub fn parse_overlay(current: &AgentSettings, text: &str) -> Result<Overlay> {
             }
             _ => {
                 return Err(Error::new(format!(
-                    "config line {}: unknown key {key}",
+                    "config line {}: unknown key",
                     line_no + 1
                 )));
             }
@@ -238,5 +238,11 @@ domains = system,processor
         );
         assert_eq!(overlay.settings.temporality, Temporality::Delta);
         assert_eq!(overlay.settings.batch_size, 8);
+    }
+
+    #[test]
+    fn unknown_key_error_does_not_echo_source_line() {
+        let err = parse_overlay(&base(), "Bearer secret-token-value = 1\n").unwrap_err();
+        assert!(!err.to_string().contains("secret-token-value"));
     }
 }

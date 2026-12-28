@@ -245,8 +245,11 @@ fn run(args: Vec<String>) -> Result<()> {
         }
         if let Some(endpoint) = live.endpoint.clone() {
             if Instant::now() >= next_export {
-                let failed = send_ready(&mut ring, &endpoint, export.post_timeout, &stats);
-                if failed {
+                let progress = send_ready(&mut ring, &endpoint, export.post_timeout, &stats);
+                if progress.exported > 0 {
+                    backoff.reset();
+                }
+                if progress.failed {
                     let delay = backoff.next();
                     next_export = Instant::now() + delay;
                     eprintln!("zvm-agent: OTLP export failed; retrying in {delay:?}");
@@ -292,7 +295,12 @@ fn report_rejection(result: Result<()>) -> Result<()> {
     result
 }
 
-fn send_ready(ring: &mut Ring, endpoint: &str, post_timeout: Duration, stats: &Stats) -> bool {
+fn send_ready(
+    ring: &mut Ring,
+    endpoint: &str,
+    post_timeout: Duration,
+    stats: &Stats,
+) -> queue::ExportProgress {
     let deadline = Instant::now() + post_timeout;
     let progress = queue::export_queued(
         ring,
@@ -310,7 +318,7 @@ fn send_ready(ring: &mut Ring, endpoint: &str, post_timeout: Duration, stats: &S
     stats.add_exported(progress.exported);
     stats.add_dropped(progress.dropped);
     stats.set_depth(ring.len() as u64);
-    progress.failed
+    progress
 }
 
 fn flush(
@@ -349,6 +357,9 @@ fn flush(
         stats.add_dropped(progress.dropped);
         undelivered = undelivered.saturating_add(progress.dropped);
         stats.set_depth(ring.len() as u64);
+        if progress.exported > 0 {
+            backoff.reset();
+        }
         if ring.is_empty() {
             break;
         }
