@@ -62,10 +62,17 @@ fn grpc_rotates_a_bearer_file_and_lowercases_the_header() {
         .headers
         .iter()
         .any(|(name, _)| name == "Authorization"));
-    let payload = String::from_utf8_lossy(&captured[0].body);
-    assert!(payload.contains("zvm.monitor.system.cpu.count"));
-    assert!(payload.contains("explicitBounds"));
-    assert!(payload.contains("LINUX1"));
+    let decoded = grpc::decode_export_request(&captured[0].body).unwrap();
+    assert!(decoded.metrics.iter().any(|m| {
+        m.name == "zvm.monitor.system.cpu.count"
+            && matches!(&m.kind, grpc::DecodedKind::Gauge(pts) if pts.first().map(|p| p.value) == Some(2.0))
+    }));
+    assert!(decoded.metrics.iter().any(|m| {
+        m.name == "zvm.monitor.dispatch.latency"
+            && matches!(&m.kind, grpc::DecodedKind::Histogram { points, .. }
+                if points.first().map(|p| p.explicit_bounds.as_slice()) == Some(&[0.005][..])
+                    && points[0].attributes.iter().any(|(_, v)| v == "LINUX1"))
+    }));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -194,7 +201,7 @@ fn replay_over_grpc_keeps_metrics_after_a_corrupt_frame() {
         captured[0].header("authorization"),
         Some("Bearer unit-test-token")
     );
-    let payload = String::from_utf8_lossy(&captured[0].body);
+    let decoded = grpc::decode_export_request(&captured[0].body).unwrap();
     for name in [
         "zvm.monitor.system.cpu.count",
         "zvm.monitor.processor.utilization",
@@ -205,12 +212,20 @@ fn replay_over_grpc_keeps_metrics_after_a_corrupt_frame() {
         "zvm.monitor.guest.cpu.time",
         "zvm.monitor.dispatch.latency",
         "zvm.agent.scrape.duration",
-        "explicitBounds",
-        "LINUX1",
-        "0190",
-        "skipped",
     ] {
-        assert!(payload.contains(name), "{name} missing from grpc replay");
+        assert!(
+            decoded.metrics.iter().any(|m| m.name == name),
+            "{name} missing from grpc replay"
+        );
+    }
+    assert!(decoded.metrics.iter().any(|m| {
+        m.name == "zvm.monitor.dispatch.latency"
+            && matches!(&m.kind, grpc::DecodedKind::Histogram { points, .. }
+                if points.first().map(|p| !p.explicit_bounds.is_empty()).unwrap_or(false))
+    }));
+    let payload = String::from_utf8_lossy(&captured[0].body);
+    for attr in ["LINUX1", "0190", "skipped"] {
+        assert!(payload.contains(attr), "{attr} missing from grpc replay");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -268,15 +283,25 @@ fn failed_reload_preserves_the_exporter() {
         ),
     )
     .unwrap();
-    let _ = Command::new("kill")
-        .args(["-HUP", &child.id().to_string()])
-        .status();
+    assert!(
+        Command::new("kill")
+            .args(["-HUP", &child.id().to_string()])
+            .status()
+            .expect("kill -HUP must run")
+            .success(),
+        "kill -HUP failed"
+    );
     thread::sleep(Duration::from_millis(400));
     std::fs::write(&token, "beta-token\n").unwrap();
     wait_for(&auths, "Bearer beta-token");
-    let _ = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .expect("kill -TERM must run")
+            .success(),
+        "kill -TERM failed"
+    );
     let output = child.wait_with_output().unwrap();
     stop.store(true, Ordering::SeqCst);
     let _ = TcpListener::bind("127.0.0.1:0");
@@ -373,6 +398,14 @@ fn validate_config_and_dump_schema() {
     let err = String::from_utf8_lossy(&bad.stderr);
     assert!(err.contains("bearer token file"));
     assert!(!err.contains("unit-test-token"));
+
+    let bad_endpoint = Command::new(env!("CARGO_BIN_EXE_zvm-agent"))
+        .arg("--otlp-endpoint")
+        .arg("nonsense")
+        .arg("--validate-config")
+        .output()
+        .unwrap();
+    assert!(!bad_endpoint.status.success());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

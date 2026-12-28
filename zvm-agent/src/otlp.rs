@@ -149,9 +149,9 @@ fn read_token_file(path: &str) -> Result<String> {
     let text = String::from_utf8(bytes)
         .map_err(|_| Error::new(format!("OTLP bearer token file is invalid: {path}")))?;
     let token = text.trim().to_string();
-    if !value_bytes_ok(&token) {
+    if !value_bytes_ok(&token) || !value_bytes_ok(&format!("Bearer {token}")) {
         return Err(Error::new(format!(
-            "OTLP bearer token file is invalid: {path}"
+            "OTLP bearer token file {path} is invalid"
         )));
     }
     Ok(token)
@@ -272,7 +272,11 @@ pub fn post_export(target: &ExportTarget, body: &str) -> Result<()> {
     let url = parse_http(&target.endpoint)?;
     if target.protocol == Protocol::Grpc {
         let message = crate::grpc::message_from_json(body.as_bytes());
-        let authority = format!("{}:{}", url.host, url.port);
+        let authority = if url.host.contains(':') {
+            format!("[{}]:{}", url.host, url.port)
+        } else {
+            format!("{}:{}", url.host, url.port)
+        };
         let scheme = if url.https { "https" } else { "http" };
         let lowered: Vec<(String, String)> = headers
             .iter()
@@ -285,10 +289,19 @@ pub fn post_export(target: &ExportTarget, body: &str) -> Result<()> {
         )?;
         let mut stream = DeadlineStream::new(raw, deadline);
         if url.https {
-            let mut tls = tls_wrap(&url.host, stream, target.ca_file.as_deref())?;
-            return crate::grpc::exchange(&mut tls, &authority, scheme, &lowered, &message);
+            let mut tls = tls_wrap_alpn(&url.host, stream, target.ca_file.as_deref(), &["h2"])?;
+            return crate::grpc::exchange_until(
+                &mut tls, &authority, scheme, &lowered, &message, deadline,
+            );
         }
-        return crate::grpc::exchange(&mut stream, &authority, scheme, &lowered, &message);
+        return crate::grpc::exchange_until(
+            &mut stream,
+            &authority,
+            scheme,
+            &lowered,
+            &message,
+            deadline,
+        );
     }
     let raw = connect_timeout(
         &url.host,
@@ -440,7 +453,19 @@ fn tls_wrap<S: Read + Write>(
     stream: S,
     ca_file: Option<&str>,
 ) -> Result<native_tls::TlsStream<S>> {
+    tls_wrap_alpn(host, stream, ca_file, &[])
+}
+
+fn tls_wrap_alpn<S: Read + Write>(
+    host: &str,
+    stream: S,
+    ca_file: Option<&str>,
+    alpns: &[&str],
+) -> Result<native_tls::TlsStream<S>> {
     let mut builder = native_tls::TlsConnector::builder();
+    if !alpns.is_empty() {
+        builder.request_alpns(alpns);
+    }
     if let Some(path) = ca_file {
         let pem = std::fs::read_to_string(path)
             .map_err(|_| Error::new(format!("cannot read CA bundle {path}")))?;
@@ -1154,6 +1179,22 @@ mod tests {
             "TLS handshake ignored deadline: {elapsed:?} ({err})"
         );
         let _ = handle.join();
+    }
+
+    #[test]
+    fn bearer_file_validation_counts_bearer_prefix_against_4096_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "zvm-agent-bearer-cap-{}-{}",
+            std::process::id(),
+            port_salt()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("token");
+        std::fs::write(&path, "a".repeat(4090)).unwrap();
+        let header =
+            Header::parse("Authorization", &format!("bearer-file:{}", path.display())).unwrap();
+        assert!(header.validate_source().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn port_salt() -> u16 {

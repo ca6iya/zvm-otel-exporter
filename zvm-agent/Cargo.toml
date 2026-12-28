@@ -15,4 +15,4 @@ name = "serialize"
 harness = false
 
 [dependencies]
-native-tls = "=0.2.12"
+native-tls = { version = "=0.2.12", features = ["alpn"] }
