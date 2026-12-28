@@ -332,6 +332,47 @@ def test_reload_waits_until_the_active_export_finishes(monkeypatch) -> None:
     assert server.authorizations[-1] == "Bearer beta-token"
 
 
+def test_env_change_reaches_next_http_request(monkeypatch) -> None:
+    from http.server import HTTPServer
+    from opentelemetry.sdk.metrics.export import MetricsData
+    from zvm_otel_exporter.otel import LiveOtlpExporter
+
+    seen: list[tuple[str | None, str | None]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            seen.append((self.headers.get("Authorization"), self.headers.get("Content-Type")))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, _fmt: str, *_args) -> None:
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("TOK", "old")
+    exporter = LiveOtlpExporter(
+        OtlpConfig(
+            enabled=True,
+            protocol="http",
+            endpoint=f"http://127.0.0.1:{server.server_address[1]}",
+            headers={"Authorization": "bearer-env:TOK"},
+        )
+    )
+    try:
+        exporter.export(MetricsData(resource_metrics=[]))
+        monkeypatch.setenv("TOK", "new")
+        exporter.export(MetricsData(resource_metrics=[]))
+    finally:
+        exporter.shutdown()
+        server.shutdown()
+        server.server_close()
+    assert [item[0] for item in seen] == ["Bearer old", "Bearer new"]
+    assert all(item[1] == "application/x-protobuf" for item in seen)
+
+
 class _Hold(ThreadingHTTPServer):
     def __init__(self) -> None:
         self.authorizations: list[str] = []
