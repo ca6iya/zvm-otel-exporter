@@ -71,23 +71,47 @@ class OutcomeRecorder:
 
 
 def recording_session(recorder: OutcomeRecorder):
-    """A requests session for the SDK's OTLP/HTTP exporter."""
+    """A requests session for the SDK's OTLP/HTTP metric exporter.
+
+    Requests go through the session the SDK would use without this one: the
+    credential provider's, when an operator configured it, or a plain one. A
+    provider that cannot be loaded raises, as it does in the SDK.
+    """
 
     import requests
+    from opentelemetry.exporter.otlp.proto.http._common import _load_session_from_envvar
+
+    # The general provider variable is read first, inside the SDK function.
+    provided = _load_session_from_envvar(
+        "OTEL_PYTHON_EXPORTER_OTLP_HTTP_METRICS_CREDENTIAL_PROVIDER"
+    )
+    selected = provided if provided is not None else requests.Session()
 
     class RecordingSession(requests.Session):
-        def send(self, request, **kwargs):  # noqa: ANN001
+        """Holds the SDK's settings. The selected session is never changed,
+        because a provider may share it with other exporters."""
+
+        def request(self, method, url, **kwargs):  # noqa: ANN001
             wanted = kwargs.get("timeout")
             wanted = wanted if isinstance(wanted, (int, float)) else None
             try:
                 kwargs["timeout"] = recorder.request_timeout(wanted)
             except TimeoutError as exc:
-                raise requests.Timeout(str(exc), request=request) from None
-            response = super().send(request, **kwargs)
+                raise requests.Timeout(str(exc)) from None
+            kwargs["headers"] = {**self.headers, **(kwargs.get("headers") or {})}
+            kwargs.setdefault("verify", self.verify)
+            kwargs.setdefault("cert", self.cert)
+            response = selected.request(method, url, **kwargs)
             recorder.http(response.status_code, response.content)
             return response
 
-    return RecordingSession()
+        def close(self) -> None:
+            selected.close()
+            super().close()
+
+    session = RecordingSession()
+    session.headers.clear()  # the selected session has its own defaults
+    return session
 
 
 def record_grpc(exporter: Any, recorder: OutcomeRecorder) -> None:

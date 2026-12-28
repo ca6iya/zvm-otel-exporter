@@ -6,7 +6,9 @@
 //! process has no TLS stack and no token handling.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
@@ -213,11 +215,34 @@ fn chunks_complete(mut body: &[u8]) -> bool {
     }
 }
 
+/// Runs a name lookup for at most `timeout`. The system call has no deadline
+/// of its own, so a stalled lookup is left behind on its thread.
+fn resolve_within<F>(timeout: Duration, lookup: F) -> Option<Vec<SocketAddr>>
+where
+    F: FnOnce() -> Option<Vec<SocketAddr>> + Send + 'static,
+{
+    let (sender, receiver) = mpsc::channel();
+    thread::Builder::new()
+        .name("otlp-resolve".to_string())
+        .spawn(move || {
+            let _ = sender.send(lookup());
+        })
+        .ok()?;
+    receiver.recv_timeout(timeout).ok().flatten()
+}
+
 fn connect_timeout(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
-    let addrs = (host, port)
-        .to_socket_addrs()
-        .map_err(|_| Error::new(format!("cannot resolve {host}:{port}")))?;
     let deadline = Instant::now() + timeout;
+    let addrs = match host.parse::<IpAddr>() {
+        Ok(ip) => vec![SocketAddr::new(ip, port)],
+        Err(_) => {
+            let name = host.to_string();
+            resolve_within(timeout, move || {
+                Some((name.as_str(), port).to_socket_addrs().ok()?.collect())
+            })
+            .ok_or_else(|| Error::new(format!("cannot resolve {host}:{port}")))?
+        }
+    };
     let mut saw_address = false;
     for addr in addrs {
         saw_address = true;
@@ -419,7 +444,19 @@ mod tests {
     use crate::snapshot::{Kind, Point, Snapshot};
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::thread;
+
+    #[test]
+    fn a_stalled_name_lookup_ends_at_the_deadline() {
+        let (release, stalled) = mpsc::channel::<()>();
+        let began = Instant::now();
+        let found = resolve_within(Duration::from_millis(50), move || {
+            let _ = stalled.recv();
+            Some(Vec::new())
+        });
+        assert!(found.is_none());
+        assert!(began.elapsed() < Duration::from_secs(2));
+        drop(release);
+    }
 
     #[test]
     fn json_names_both_cpu_seconds_and_the_lpar() {
