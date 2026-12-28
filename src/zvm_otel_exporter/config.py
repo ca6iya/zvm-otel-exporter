@@ -255,15 +255,7 @@ def validate(config: Config) -> None:
     if not config.prometheus_enabled and not config.otlp.enabled:
         errors.append("enable the Prometheus endpoint, the OTLP exporter, or both")
     if config.otlp.enabled:
-        if not config.otlp.endpoint.strip():
-            errors.append("OTLP endpoint is required when the OTLP exporter is enabled")
-        if config.otlp.protocol not in {"grpc", "http"}:
-            errors.append("OTLP protocol must be grpc or http")
-        if config.otlp.timeout <= 0:
-            errors.append("OTLP timeout must be positive")
-        if config.otlp.ca_file:
-            errors.extend(_ca_errors(config.otlp.ca_file))
-        errors.extend(_header_errors(config.otlp.headers))
+        errors.extend(validate_otlp(config.otlp))
     if not 1 <= config.otlp.queue_size <= 1024:
         errors.append("OTLP queue size must be from 1 to 1024")
     if not 0 < config.otlp.backoff_initial < float("inf"):
@@ -875,13 +867,38 @@ def _env_token(header: str, var: str, env: Mapping[str, str]) -> str:
     return token
 
 
+def validate_otlp(otlp: OtlpConfig) -> list[str]:
+    errors: list[str] = []
+    endpoint = otlp.endpoint.strip()
+    if not endpoint:
+        errors.append("OTLP endpoint is required when the OTLP exporter is enabled")
+    elif any(char.isspace() or ord(char) < 0x20 for char in endpoint):
+        errors.append("OTLP endpoint must not contain whitespace")
+    elif "://" in endpoint:
+        parts = urlsplit(endpoint)
+        if parts.scheme not in {"http", "https"} or not parts.netloc or not parts.hostname:
+            errors.append("OTLP endpoint must be an http or https URL or host:port")
+        if parts.username or parts.password or "@" in parts.netloc:
+            errors.append("do not put credentials in the OTLP endpoint; set a header instead")
+    elif "@" in endpoint or endpoint.startswith("/"):
+        errors.append("do not put credentials in the OTLP endpoint; set a header instead")
+    if otlp.protocol not in {"grpc", "http"}:
+        errors.append("OTLP protocol must be grpc or http")
+    if otlp.timeout <= 0:
+        errors.append("OTLP timeout must be positive")
+    if otlp.ca_file:
+        errors.extend(_ca_errors(otlp.ca_file))
+    errors.extend(_header_errors(otlp.headers))
+    return errors
+
+
 def _header_errors(headers: Mapping[str, str]) -> list[str]:
     errors: list[str] = []
     seen: set[str] = set()
     for name, value in headers.items():
         folded = name.lower()
         if not name or folded in seen or _header_name_bad(name):
-            errors.append(f"OTLP header name is invalid: {name}")
+            errors.append("OTLP header name is invalid")
             continue
         seen.add(folded)
         if value.startswith("bearer-env:") or value.startswith("env:"):

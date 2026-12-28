@@ -28,7 +28,13 @@ from opentelemetry.sdk.resources import Resource
 from zvm_otel_exporter import __version__
 from zvm_otel_exporter.batch import ExporterStats, QueuedMetricExporter
 from zvm_otel_exporter.catalog import CATALOG
-from zvm_otel_exporter.config import OtlpConfig, require_ca_bundle, resolve_headers
+from zvm_otel_exporter.config import (
+    ConfigError,
+    OtlpConfig,
+    require_ca_bundle,
+    resolve_headers,
+    validate_otlp,
+)
 from zvm_otel_exporter.models import samples_for_export
 
 log = logging.getLogger(__name__)
@@ -267,6 +273,9 @@ class LiveLogExporter:
 def build_metric_exporter(config: OtlpConfig):
     """OTLP metric client with resolved headers, timeout, and CA bundle."""
 
+    errors = validate_otlp(config)
+    if errors:
+        raise ConfigError("; ".join(errors))
     if config.ca_file:
         require_ca_bundle(config.ca_file)
     headers = _transport_headers(resolve_headers(config.headers), config.protocol)
@@ -293,6 +302,9 @@ def build_metric_exporter(config: OtlpConfig):
 
 
 def build_log_exporter(config: OtlpConfig):
+    errors = validate_otlp(config)
+    if errors:
+        raise ConfigError("; ".join(errors))
     if config.ca_file:
         require_ca_bundle(config.ca_file)
     headers = _transport_headers(resolve_headers(config.headers), config.protocol)

@@ -6,13 +6,14 @@ from __future__ import annotations
 
 import subprocess
 import threading
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
 from zvm_otel_exporter.app import ExporterApp
-from zvm_otel_exporter.config import ConfigError, OtlpConfig, load_config, resolve_headers
+from zvm_otel_exporter.config import ConfigError, OtlpConfig, load_config, resolve_headers, validate
 from zvm_otel_exporter.models import Sample, Snapshot
 from zvm_otel_exporter.otel import SnapshotStore, build_metric_exporter, start_otel
 
@@ -373,6 +374,73 @@ def test_env_change_reaches_next_http_request(monkeypatch) -> None:
         server.server_close()
     assert [item[0] for item in seen] == ["Bearer old", "Bearer new"]
     assert all(item[1] == "application/x-protobuf" for item in seen)
+
+
+def test_reload_validates_otlp_when_file_disables_otlp_and_rejects_url_credentials(
+    tmp_path: Path, caplog
+) -> None:
+    path = tmp_path / "exporter.yaml"
+    path.write_text(
+        "\n".join(
+            [
+                "feilong:",
+                "  enabled: false",
+                "vmcp:",
+                "  enabled: true",
+                "exporters:",
+                "  prometheus: true",
+                "  otlp: true",
+                "otlp:",
+                "  protocol: http",
+                "  endpoint: http://127.0.0.1:4318",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    args = type("Args", (), {"config": str(path)})()
+    config = load_config(args)
+    app = ExporterApp(config, args)
+    app._otel = start_otel(config.otlp, app.store, export_interval_ms=3_600_000)
+    try:
+        path.write_text(
+            "\n".join(
+                [
+                    "feilong:",
+                    "  enabled: false",
+                    "vmcp:",
+                    "  enabled: true",
+                    "exporters:",
+                    "  prometheus: true",
+                    "  otlp: false",
+                    "otlp:",
+                    "  protocol: http",
+                    "  endpoint: ''",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        with caplog.at_level("ERROR", logger="zvm_otel_exporter.app"):
+            app.reload_config()
+        assert "config reload failed" in caplog.text
+        assert app._otel.live._config.endpoint == "http://127.0.0.1:4318"
+    finally:
+        app._otel.shutdown()
+
+    with pytest.raises(ConfigError, match="credentials"):
+        validate(
+            replace(
+                config,
+                otlp=replace(config.otlp, endpoint="http://user:secret-pass@127.0.0.1:4318"),
+            )
+        )
+    with pytest.raises(ConfigError) as exc_info:
+        validate(
+            replace(
+                config,
+                otlp=replace(config.otlp, headers={"Bearer secret-header-leak": "1"}),
+            )
+        )
+    assert "secret-header-leak" not in str(exc_info.value)
 
 
 class _Hold(ThreadingHTTPServer):

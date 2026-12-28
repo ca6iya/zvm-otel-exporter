@@ -463,7 +463,10 @@ fn reload_config(
             if overlay.settings.flush_interval != live.flush_interval {
                 *next_scrape = Instant::now() + overlay.settings.flush_interval;
             }
-            if overlay.settings.endpoint != live.endpoint {
+            if overlay.settings.endpoint != live.endpoint
+                || overlay.settings.headers != live.headers
+                || overlay.settings.ca_file != live.ca_file
+            {
                 backoff.reset();
                 *next_export = Instant::now();
             }
