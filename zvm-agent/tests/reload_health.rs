@@ -33,7 +33,7 @@ fn reload_keeps_health_counters_and_queued_batches() {
         temporality: Temporality::Cumulative,
         domains: DomainSet::all(),
         headers: vec![zvm_agent::otlp::Header::parse("X-Scope", "before").unwrap()],
-        ca_file: None,
+        ca: None,
         timeout: Duration::from_secs(10),
         protocol: zvm_agent::otlp::Protocol::Http,
         max_series: 4096,
@@ -47,7 +47,7 @@ fn reload_keeps_health_counters_and_queued_batches() {
     assert_eq!(overlay.settings.timeout, Duration::from_millis(1500));
     assert_eq!(overlay.settings.headers.len(), 1);
     assert_eq!(overlay.settings.headers[0].name, "Authorization");
-    assert!(overlay.settings.ca_file.is_none());
+    assert!(overlay.settings.ca.is_none());
     ring.set_capacity(overlay.settings.batch_size);
     assert_eq!(overlay.settings.temporality, Temporality::Delta);
     assert!(overlay.settings.domains.system());

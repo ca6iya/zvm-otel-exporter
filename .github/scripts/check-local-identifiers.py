@@ -30,7 +30,7 @@ def _file_text(path: str) -> str:
 
 def main() -> int:
     listed = subprocess.check_output(["git", "ls-files", "-z"])
-    paths = [path.decode() for path in listed.split(b"\0") if path]
+    paths = [os.fsdecode(path) for path in listed.split(b"\0") if path]
     failed = False
     for path in paths:
         text = os.readlink(path) if os.path.islink(path) else _file_text(path)

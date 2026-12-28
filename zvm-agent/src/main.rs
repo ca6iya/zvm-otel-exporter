@@ -193,6 +193,7 @@ fn run(args: Vec<String>) -> Result<()> {
             "--replay replaces --monitor-file and --monitor-frames",
         ));
     }
+    let replaying = replay.is_some();
     if let Some(path) = replay {
         paths.monitor_frames = Some(path.into());
     }
@@ -201,12 +202,10 @@ fn run(args: Vec<String>) -> Result<()> {
             "pass either --monitor-file or --monitor-frames, not both",
         ));
     }
-    if let Some(path) = &ca_file {
-        if !Path::new(path).is_file() {
-            return Err(Error::new(format!("CA bundle not found: {path}")));
-        }
-        otlp::validate_ca_bundle(path)?;
-    }
+    let ca = match &ca_file {
+        Some(path) => Some(otlp::CaBundle::load(path)?),
+        None => None,
+    };
     if export.queue_size == 0 || export.queue_size > 1024 {
         return Err(Error::new("--queue-size must be from 1 to 1024"));
     }
@@ -225,7 +224,7 @@ fn run(args: Vec<String>) -> Result<()> {
         temporality,
         domains,
         headers,
-        ca_file,
+        ca,
         timeout: export.post_timeout,
         protocol,
         max_series,
@@ -233,7 +232,8 @@ fn run(args: Vec<String>) -> Result<()> {
     };
     if let Some(path) = &config_path {
         let overlay = config::load_file(Path::new(path), &live)?;
-        if overlay.flush_interval_set && !once {
+        // A replay runs once unless --interval asks for more.
+        if overlay.flush_interval_set && !once && !replaying {
             interval = Some(overlay.settings.flush_interval);
         }
         live = overlay.settings;
@@ -246,9 +246,6 @@ fn run(args: Vec<String>) -> Result<()> {
     }
     if let Some(endpoint) = &live.endpoint {
         otlp::check_route(endpoint, live.protocol)?;
-    }
-    if let Some(ca_file) = &live.ca_file {
-        otlp::validate_ca_bundle(ca_file)?;
     }
     otlp::check_headers(&live.headers)?;
     if validate_config {
@@ -278,6 +275,8 @@ fn run(args: Vec<String>) -> Result<()> {
     let mut pause = live.flush_interval;
     let mut next_scrape = Instant::now();
     let mut next_export = Instant::now();
+    let mut retrying = false;
+    let mut failure = None;
     loop {
         if signals::stop_requested() {
             break;
@@ -298,11 +297,23 @@ fn run(args: Vec<String>) -> Result<()> {
                 &stats,
                 export.health_addr.is_some(),
             );
+            // An idle export waits for the next scrape, which may now be
+            // sooner. A retry keeps its backoff.
+            if !retrying {
+                next_export = next_export.min(next_scrape);
+            }
         }
         if Instant::now() >= next_scrape {
             let began = Instant::now();
             paths.domains = live.domains;
-            let mut snapshot = snapshot::collect(&paths)?;
+            let mut snapshot = match snapshot::collect(&paths) {
+                Ok(snapshot) => snapshot,
+                Err(err) => {
+                    // Batches from earlier scrapes still get their flush.
+                    failure = Some(err);
+                    break;
+                }
+            };
             stats.add_dropped(snapshot.cardinality_dropped());
             let elapsed = began.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
             stats.set_scrape_ns(elapsed);
@@ -311,10 +322,14 @@ fn run(args: Vec<String>) -> Result<()> {
                 dispatch_hist.observe(*sample, now);
             }
             scrape_hist.observe(elapsed as f64 / 1_000_000_000.0, now);
-            snapshot.histograms = vec![
-                dispatch_hist.view(live.temporality, now),
-                scrape_hist.view(live.temporality, now),
-            ];
+            if live.domains.processor() {
+                snapshot
+                    .histograms
+                    .push(dispatch_hist.view(live.temporality, now));
+            }
+            snapshot
+                .histograms
+                .push(scrape_hist.view(live.temporality, now));
             unknown_starts.apply(&mut snapshot, now, live.temporality);
             let body = otlp::metrics_json(&snapshot, now, live.temporality);
             if print {
@@ -353,6 +368,7 @@ fn run(args: Vec<String>) -> Result<()> {
                 if progress.exported > 0 {
                     backoff.reset();
                 }
+                retrying = progress.failed;
                 if progress.failed {
                     let delay = backoff.next();
                     next_export = Instant::now() + delay;
@@ -384,7 +400,10 @@ fn run(args: Vec<String>) -> Result<()> {
         )?;
     }
     drop(health_server);
-    Ok(())
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// Print a response that ends a batch without storing all of it. The queue
@@ -531,7 +550,7 @@ fn reload_config(
             }
             if overlay.settings.endpoint != live.endpoint
                 || overlay.settings.headers != live.headers
-                || overlay.settings.ca_file != live.ca_file
+                || overlay.settings.ca != live.ca
                 || overlay.settings.protocol != live.protocol
             {
                 backoff.reset();
@@ -650,12 +669,12 @@ max_series, and metrics.
 Extra ids are counted on zvm.monitor.decode with state cardinality and are
 not kept. --metrics serves GET /metrics as OpenMetrics next to /healthz and
 requires --health-addr. --validate-config checks the config syntax, the CA
-bundle, and that each header variable and bearer-file can be read, then exits. --dump-schema prints the JSON
-metric catalog.
+bundle, and that each header variable and bearer-file can be read, then
+exits. --dump-schema prints the JSON metric catalog.
 
 --replay FILE reads a binary capture and runs one export unless --interval is
-set. --generate-frames FILE writes a deterministic capture of every decoded
-domain. --seed selects that capture and defaults to 1. --replay does not open
+set; flush_interval_ms in --config does not repeat it. --generate-frames FILE
+writes a deterministic capture of every decoded domain. --seed selects that capture and defaults to 1. --replay does not open
 /dev/monreader.
 
 zvm.linux.cpu.time is /proc/stat. zvm.linux.hypfs.guest.cpu.time is DIAG 2FC.

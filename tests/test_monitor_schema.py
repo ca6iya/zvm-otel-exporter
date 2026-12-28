@@ -130,3 +130,31 @@ def test_every_prefix_and_random_separator_keeps_later_records() -> None:
     parsed = decode_frames(truncated_v1_then_system)
     assert parsed.skipped == 1
     assert project(parsed)["zvm.monitor.system.cpu.count"] == 8
+
+
+def test_a_cut_header_does_not_swallow_the_next_frame() -> None:
+    by_name = {item["name"]: bytes.fromhex(item["hex"]) for item in _schema()["examples"]}
+    system, guest = by_name["system"], by_name["guest"]
+
+    parsed = decode_frames(system[:8] + system)
+    assert parsed.systems == decode_frames(system).systems
+    assert (parsed.skipped, parsed.truncated) == (0, 1)
+
+    body = bytes([0, 21, 0xA7, 2, 0x13, 2, 0, 0]) + b"LINUX1  " + (3).to_bytes(4, "big")
+    checksum = 0
+    for byte in body:
+        checksum ^= byte
+    parsed = decode_frames(guest[:8] + body + bytes([checksum]))
+    assert parsed.guests == []
+    assert parsed.users == [("LINUX1", 3)]
+    assert (parsed.skipped, parsed.truncated) == (1, 0)
+
+
+def test_a_userid_outside_ascii_is_skipped() -> None:
+    guest = bytes.fromhex(
+        next(item["hex"] for item in _schema()["examples"] if item["name"] == "guest")
+    )
+    assert decode_frames(guest).guests == [("LINUX1", 1.5)]
+    parsed = decode_frames(guest[:16] + "é".encode() + b" " * 6)
+    assert parsed.guests == []
+    assert parsed.skipped == 1

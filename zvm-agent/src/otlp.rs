@@ -11,6 +11,7 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
@@ -224,7 +225,7 @@ pub struct ExportTarget {
     pub endpoint: String,
     pub timeout: Duration,
     pub headers: Vec<Header>,
-    pub ca_file: Option<String>,
+    pub ca: Option<CaBundle>,
     pub protocol: Protocol,
 }
 
@@ -268,7 +269,7 @@ pub fn post_metrics(endpoint: &str, body: &str, timeout: Duration) -> Result<()>
             endpoint: endpoint.to_string(),
             timeout,
             headers: Vec::new(),
-            ca_file: None,
+            ca: None,
             protocol: Protocol::Http,
         },
         body,
@@ -301,7 +302,7 @@ pub fn post_export(target: &ExportTarget, body: &str) -> Result<()> {
         )?;
         let mut stream = DeadlineStream::new(raw, deadline);
         if url.https {
-            let mut tls = tls_wrap_alpn(&url.host, stream, target.ca_file.as_deref(), &["h2"])?;
+            let mut tls = tls_wrap_alpn(&url.host, stream, target.ca.as_ref(), &["h2"])?;
             return crate::grpc::exchange_until(
                 &mut tls, &authority, scheme, &lowered, &message, deadline,
             );
@@ -323,7 +324,7 @@ pub fn post_export(target: &ExportTarget, body: &str) -> Result<()> {
     let mut stream = DeadlineStream::new(raw, deadline);
     let request = request_bytes(&url, body, &headers);
     if url.https {
-        let mut tls = tls_wrap(&url.host, stream, target.ca_file.as_deref())?;
+        let mut tls = tls_wrap(&url.host, stream, target.ca.as_ref())?;
         tls.write_all(&request).map_err(map_write_error(true))?;
         let response = read_response(&mut tls)?;
         return accept_response(&response);
@@ -380,26 +381,57 @@ impl Write for DeadlineStream {
 
 const WRITE_CHUNK: usize = 16 * 1024;
 
-pub fn validate_ca_bundle(path: &str) -> Result<()> {
-    let pem = std::fs::read_to_string(path)
-        .map_err(|_| Error::new(format!("cannot read CA bundle {path}")))?;
-    if pem.len() > 1024 * 1024 {
-        return Err(Error::new(format!("CA bundle {path} is too large")));
+const CA_CAP: u64 = 1024 * 1024;
+const CA_MAX_CERTS: usize = 64;
+
+/// The certificates of a CA file, read and checked once. Exports use this
+/// copy, so replacing the file has no effect until a reload accepts it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaBundle {
+    pub path: String,
+    certs: Arc<Vec<String>>,
+}
+
+impl CaBundle {
+    pub fn load(path: &str) -> Result<Self> {
+        let unreadable = || Error::new(format!("cannot read CA bundle {path}"));
+        // Opening a FIFO would block, so only a regular file is opened.
+        if !std::path::Path::new(path).is_file() {
+            return Err(Error::new(format!("CA bundle not found: {path}")));
+        }
+        let file = std::fs::File::open(path).map_err(|_| unreadable())?;
+        let mut pem = Vec::new();
+        file.take(CA_CAP + 1)
+            .read_to_end(&mut pem)
+            .map_err(|_| unreadable())?;
+        if pem.len() as u64 > CA_CAP {
+            return Err(Error::new(format!("CA bundle {path} is too large")));
+        }
+        let certs = pem_certificates(&String::from_utf8_lossy(&pem));
+        if certs.len() > CA_MAX_CERTS {
+            return Err(Error::new(format!(
+                "CA bundle {path} has too many certificates"
+            )));
+        }
+        let bundle = Self {
+            path: path.to_string(),
+            certs: Arc::new(certs),
+        };
+        if bundle.certs.is_empty() || bundle.certificates().is_err() {
+            return Err(Error::new(format!("CA bundle {path} is not valid PEM")));
+        }
+        Ok(bundle)
     }
-    let certs = pem_certificates(&pem);
-    if certs.is_empty() {
-        return Err(Error::new(format!("CA bundle {path} is not valid PEM")));
+
+    fn certificates(&self) -> Result<Vec<native_tls::Certificate>> {
+        self.certs
+            .iter()
+            .map(|cert| {
+                native_tls::Certificate::from_pem(cert.as_bytes())
+                    .map_err(|_| Error::new("CA bundle is not valid PEM"))
+            })
+            .collect()
     }
-    if certs.len() > 64 {
-        return Err(Error::new(format!(
-            "CA bundle {path} has too many certificates"
-        )));
-    }
-    for cert in certs {
-        native_tls::Certificate::from_pem(cert.as_bytes())
-            .map_err(|_| Error::new(format!("CA bundle {path} is not valid PEM")))?;
-    }
-    Ok(())
 }
 
 fn map_write_error(https: bool) -> impl Fn(std::io::Error) -> Error {
@@ -463,38 +495,24 @@ fn request_bytes(url: &HttpUrl, body: &str, headers: &[(String, String)]) -> Vec
 fn tls_wrap<S: Read + Write>(
     host: &str,
     stream: S,
-    ca_file: Option<&str>,
+    ca: Option<&CaBundle>,
 ) -> Result<native_tls::TlsStream<S>> {
-    tls_wrap_alpn(host, stream, ca_file, &[])
+    tls_wrap_alpn(host, stream, ca, &[])
 }
 
 fn tls_wrap_alpn<S: Read + Write>(
     host: &str,
     stream: S,
-    ca_file: Option<&str>,
+    ca: Option<&CaBundle>,
     alpns: &[&str],
 ) -> Result<native_tls::TlsStream<S>> {
     let mut builder = native_tls::TlsConnector::builder();
     if !alpns.is_empty() {
         builder.request_alpns(alpns);
     }
-    if let Some(path) = ca_file {
-        let pem = std::fs::read_to_string(path)
-            .map_err(|_| Error::new(format!("cannot read CA bundle {path}")))?;
-        let mut added = 0_usize;
-        for block in pem_certificates(&pem) {
-            let cert = native_tls::Certificate::from_pem(block.as_bytes())
-                .map_err(|_| Error::new(format!("CA bundle {path} is not valid PEM")))?;
+    if let Some(ca) = ca {
+        for cert in ca.certificates()? {
             builder.add_root_certificate(cert);
-            added += 1;
-            if added > 64 {
-                return Err(Error::new(format!(
-                    "CA bundle {path} has too many certificates"
-                )));
-            }
-        }
-        if added == 0 {
-            return Err(Error::new(format!("CA bundle {path} has no certificates")));
         }
     }
     let connector = builder
@@ -542,7 +560,7 @@ fn read_response(stream: &mut dyn Read) -> Result<Vec<u8>> {
                 }
                 let take = n.min(room);
                 response.extend_from_slice(&buf[..take]);
-                if response.len() == RESPONSE_CAP as usize {
+                if response.len() == RESPONSE_CAP as usize || response_complete(&response) {
                     break;
                 }
             }
@@ -559,6 +577,50 @@ fn read_response(stream: &mut dyn Read) -> Result<Vec<u8>> {
 }
 
 const RESPONSE_CAP: u64 = 8192;
+
+/// Whether the whole response has arrived, by its own framing. A collector
+/// that answers and then resets the connection has still answered.
+fn response_complete(response: &[u8]) -> bool {
+    let Some(split) = response.windows(4).position(|part| part == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&response[..split]).to_ascii_lowercase();
+    let body = &response[split + 4..];
+    let field = |name: &str| {
+        head.lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.trim() == name)
+            .map(|(_, value)| value.trim().to_string())
+    };
+    if let Some(coding) = field("transfer-encoding") {
+        return coding.ends_with("chunked") && chunks_complete(body);
+    }
+    match field("content-length").map(|value| value.parse::<usize>()) {
+        Some(Ok(length)) => body.len() >= length,
+        _ => false,
+    }
+}
+
+fn chunks_complete(mut body: &[u8]) -> bool {
+    loop {
+        let Some(end) = body.windows(2).position(|part| part == b"\r\n") else {
+            return false;
+        };
+        let line = String::from_utf8_lossy(&body[..end]);
+        let digits = line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(digits, 16) else {
+            return false;
+        };
+        if size == 0 {
+            return true;
+        }
+        let Some(rest) = size.checked_add(end + 4).and_then(|used| body.get(used..)) else {
+            return false;
+        };
+        body = rest;
+    }
+}
 
 fn connect_timeout(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
     let addrs = (host, port)
@@ -877,6 +939,22 @@ mod tests {
     }
 
     #[test]
+    fn a_response_is_complete_by_its_own_framing() {
+        let sized = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd";
+        assert!(response_complete(sized));
+        assert!(!response_complete(&sized[..sized.len() - 1]));
+        assert!(!response_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
+        ));
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+        assert!(response_complete(chunked));
+        assert!(!response_complete(&chunked[..chunked.len() - 6]));
+        let huge = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n";
+        assert!(!response_complete(huge));
+        assert!(!response_complete(b"HTTP/1.1 200 OK\r\n\r\nabc"));
+    }
+
+    #[test]
     fn partial_success_reports_rejected_points_and_does_not_invent_zero() {
         let body = "HTTP/1.1 200 OK\r\nContent-Length: 48\r\n\r\n{\"partialSuccess\":{\"rejectedDataPoints\":3}}";
         assert_eq!(rejected_data_points(body, false).unwrap(), 3);
@@ -969,7 +1047,7 @@ mod tests {
                 endpoint: format!("http://127.0.0.1:{port}/v1/metrics"),
                 timeout: Duration::from_secs(2),
                 headers: vec![header],
-                ca_file: None,
+                ca: None,
                 protocol: Protocol::Http,
             },
             "{}",
@@ -1006,7 +1084,7 @@ mod tests {
                 headers: vec![
                     Header::parse("Authorization", "bearer-env:ZVM_AGENT_OTLP_TOKEN").unwrap(),
                 ],
-                ca_file: None,
+                ca: None,
                 protocol: Protocol::Http,
             },
             "{}",
@@ -1101,6 +1179,9 @@ mod tests {
             }
         });
 
+        let ca = CaBundle::load(cert.to_str().unwrap()).unwrap();
+        // The export must use the copy, not whatever the file holds by now.
+        std::fs::write(&cert, "not a certificate").unwrap();
         std::env::set_var("ZVM_AGENT_OTLP_TOKEN", "unit-test-token");
         post_export(
             &ExportTarget {
@@ -1109,7 +1190,7 @@ mod tests {
                 headers: vec![
                     Header::parse("Authorization", "bearer-env:ZVM_AGENT_OTLP_TOKEN").unwrap(),
                 ],
-                ca_file: Some(cert.to_string_lossy().into_owned()),
+                ca: Some(ca),
                 protocol: Protocol::Http,
             },
             "{}",
@@ -1123,7 +1204,7 @@ mod tests {
                 endpoint: format!("https://localhost:{port}/v1/metrics"),
                 timeout: Duration::from_secs(3),
                 headers: Vec::new(),
-                ca_file: None,
+                ca: None,
                 protocol: Protocol::Http,
             },
             "{}",
@@ -1164,13 +1245,17 @@ mod tests {
         let pem = std::fs::read_to_string(&cert).unwrap();
         let sixty_five = dir.join("sixty-five.pem");
         std::fs::write(&sixty_five, pem.repeat(65)).unwrap();
-        let err = validate_ca_bundle(sixty_five.to_str().unwrap()).unwrap_err();
+        let err = CaBundle::load(sixty_five.to_str().unwrap()).unwrap_err();
         assert!(err.to_string().contains("too many certificates"), "{err}");
+        std::fs::write(&sixty_five, vec![b'x'; CA_CAP as usize + 1]).unwrap();
+        let err = CaBundle::load(sixty_five.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn bracketed_ipv6_endpoints_and_blank_env_tokens_are_handled() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let http = parse_http("http://[::1]:4318/v1/metrics").unwrap();
         assert_eq!(http.host, "::1");
         assert_eq!(http.port, 4318);
@@ -1205,7 +1290,7 @@ mod tests {
                 endpoint: format!("https://127.0.0.1:{port}/v1/metrics"),
                 timeout: Duration::from_millis(200),
                 headers: Vec::new(),
-                ca_file: None,
+                ca: None,
                 protocol: Protocol::Http,
             },
             "{}",

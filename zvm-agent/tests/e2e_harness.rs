@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use zvm_agent::grpc;
 use zvm_agent::monitor;
-use zvm_agent::otlp::{self, ExportTarget, Header, Protocol};
+use zvm_agent::otlp::{self, CaBundle, ExportTarget, Header, Protocol};
 
 #[test]
 fn grpc_rotates_a_bearer_file_and_lowercases_the_header() {
@@ -37,7 +37,7 @@ fn grpc_rotates_a_bearer_file_and_lowercases_the_header() {
                 endpoint: format!("http://127.0.0.1:{port}"),
                 timeout: Duration::from_secs(4),
                 headers: vec![Header::parse("Authorization", &header).unwrap()],
-                ca_file: None,
+                ca: None,
                 protocol: Protocol::Grpc,
             },
             &body,
@@ -138,7 +138,7 @@ fn grpc_tls_uses_the_test_ca() {
                 &format!("bearer-file:{}", token.display()),
             )
             .unwrap()],
-            ca_file: Some(cert.to_string_lossy().into_owned()),
+            ca: Some(CaBundle::load(&cert.to_string_lossy()).unwrap()),
             protocol: Protocol::Grpc,
         },
         &sample_json(),

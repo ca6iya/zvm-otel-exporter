@@ -1,0 +1,251 @@
+# Copyright 2026 z/VM OTel Exporter contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Refused, partly accepted, and late OTLP exports, against real servers."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import grpc
+import pytest
+from opentelemetry.proto.collector.metrics.v1 import metrics_service_pb2, metrics_service_pb2_grpc
+from opentelemetry.sdk.metrics.export import MetricExporter, MetricExportResult
+
+from zvm_otel_exporter import app as app_module
+from zvm_otel_exporter.batch import ExporterStats, QueuedMetricExporter, RetryQueue
+from zvm_otel_exporter.config import Config, OtlpConfig
+from zvm_otel_exporter.models import Sample, Snapshot
+from zvm_otel_exporter.otel import OtelRuntime, SnapshotStore, start_otel
+
+HTTP_STATUS = {"ok": 200, "partial": 200, "refuse": 400, "busy": 503}
+CHECK = Path(__file__).parents[1] / ".github/scripts/check-local-identifiers.py"
+
+
+def _response(answer: str):
+    response = metrics_service_pb2.ExportMetricsServiceResponse()
+    if answer == "partial":
+        response.partial_success.rejected_data_points = 2
+    return response
+
+
+def _http(answers: list[str]):
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            answer = answers.pop(0)
+            body = b"" if answer in ("refuse", "busy") else _response(answer).SerializeToString()
+            self.send_response(HTTP_STATUS[answer])
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _fmt: str, *_args) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server.server_address[1], lambda: (server.shutdown(), server.server_close())
+
+
+def _grpc(answers: list[str]):
+    class Servicer(metrics_service_pb2_grpc.MetricsServiceServicer):
+        def Export(self, request, context):  # noqa: ANN001, N802
+            del request
+            answer = answers.pop(0)
+            if answer == "refuse":
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "no")
+            if answer == "busy":
+                context.abort(grpc.StatusCode.UNAVAILABLE, "later")
+            return _response(answer)
+
+    server = grpc.server(ThreadPoolExecutor(max_workers=2))
+    metrics_service_pb2_grpc.add_MetricsServiceServicer_to_server(Servicer(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    return port, lambda: server.stop(0).wait()
+
+
+def _export(
+    protocol: str, answers: list[str], batches: int, reload: bool = False
+) -> tuple[ExporterStats, list[str]]:
+    """Send ``batches`` batches of three samples and return the counters."""
+
+    port, stop = (_http if protocol == "http" else _grpc)(answers)
+    store = SnapshotStore()
+    samples = tuple(Sample("zvm.exporter.up", 1.0, {"n": str(n)}) for n in range(3))
+    store.update(Snapshot(samples=samples, up=True, stale=False, scraped_at=1))
+    stats = ExporterStats()
+    config = OtlpConfig(
+        enabled=True,
+        endpoint=f"http://127.0.0.1:{port}",
+        protocol=protocol,
+        insecure=True,
+        timeout=5,
+        backoff_initial=0.05,
+        backoff_max=0.1,
+    )
+    runtime = start_otel(config, store, export_interval_ms=3_600_000, stats=stats)
+    try:
+        if reload:
+            runtime.apply(config)
+        for _ in range(batches):
+            assert runtime.force_flush(8000)
+        # Read before shutdown, which collects and sends once more.
+        return _copy(stats), list(answers)
+    finally:
+        answers.append("ok")
+        runtime.shutdown()
+        stop()
+
+
+def _copy(stats: ExporterStats) -> ExporterStats:
+    copy = ExporterStats()
+    _, copy.samples_exported, copy.samples_dropped, copy.buffer_depth = stats.snapshot()
+    return copy
+
+
+@pytest.mark.parametrize("protocol", ["http", "grpc"])
+def test_a_refused_batch_does_not_block_the_next_one(protocol: str, caplog) -> None:
+    stats, left = _export(protocol, ["refuse", "ok"], batches=2)
+    assert left == []
+    assert (stats.samples_dropped, stats.samples_exported, stats.buffer_depth) == (3, 3, 0)
+    reason = "HTTP 400" if protocol == "http" else "gRPC INVALID_ARGUMENT"
+    assert f"OTLP export refused ({reason}); dropped 3 samples" in caplog.text
+
+
+@pytest.mark.parametrize("protocol", ["http", "grpc"])
+def test_a_busy_collector_gets_the_same_batch_again(protocol: str) -> None:
+    stats, left = _export(protocol, ["busy", "ok"], batches=1)
+    assert left == []
+    assert (stats.samples_dropped, stats.samples_exported) == (0, 3)
+
+
+@pytest.mark.parametrize("protocol", ["http", "grpc"])
+def test_partly_rejected_samples_are_counted_as_dropped(protocol: str) -> None:
+    stats, left = _export(protocol, ["partial"], batches=1)
+    assert left == []
+    assert (stats.samples_dropped, stats.samples_exported) == (2, 1)
+
+
+@pytest.mark.parametrize("protocol", ["http", "grpc"])
+def test_a_reload_keeps_reporting_refused_and_rejected_samples(protocol: str) -> None:
+    stats, left = _export(protocol, ["refuse", "partial"], batches=2, reload=True)
+    assert left == []
+    assert (stats.samples_dropped, stats.samples_exported) == (5, 1)
+
+
+class _Slow(MetricExporter):
+    def __init__(self, seconds: float) -> None:
+        super().__init__()
+        self.seconds = seconds
+        self.started = threading.Event()
+        self.done = threading.Event()
+        self.closed = False
+
+    def export(self, metrics_data, timeout_millis: float = 0, **_kwargs):  # noqa: ANN001
+        self.started.set()
+        time.sleep(self.seconds)
+        self.done.set()
+        return MetricExportResult.SUCCESS
+
+    def force_flush(self, timeout_millis: float = 0) -> bool:
+        return True
+
+    def shutdown(self, timeout_millis: float = 0, **_kwargs) -> None:
+        self.closed = True
+
+
+def _queued(inner: _Slow) -> QueuedMetricExporter:
+    return QueuedMetricExporter(inner, capacity=8, initial=0.05, maximum=0.1, timeout_millis=5000)
+
+
+def test_shutdown_counts_every_batch_before_it_returns(caplog) -> None:
+    inner = _Slow(0.6)
+    exporter = _queued(inner)
+    for _ in range(3):
+        exporter._queue.push("batch", 1)
+    assert inner.started.wait(2)
+    began = time.monotonic()
+    exporter.shutdown(timeout_millis=50)
+    assert time.monotonic() - began < 0.4
+    assert inner.closed
+    assert exporter.stats.snapshot()[1:] == (0, 3, 0)
+    assert "OTLP shutdown dropped 3 samples" in caplog.text
+    assert inner.done.wait(2)
+    time.sleep(0.05)
+    assert exporter.stats.snapshot()[1:] == (0, 3, 0)
+
+
+def test_the_last_sends_get_only_the_time_that_is_left() -> None:
+    budgets: list[float | None] = []
+    first = threading.Event()
+
+    def send(_payload: object, budget: float | None) -> None:
+        budgets.append(budget)
+        first.set()
+        time.sleep(0.1)
+
+    queue = RetryQueue(8, send, ExporterStats(), initial=0.05, maximum=0.1)
+    queue.push("a", 1)
+    queue.push("b", 1)
+    queue.start()
+    assert first.wait(2)
+    queue.shutdown(budget_s=0.5)
+    assert budgets[0] is None
+    assert budgets[1] is not None and 0 < budgets[1] <= 0.5
+
+
+def test_a_flush_uses_its_timeout_once() -> None:
+    class Provider:
+        def force_flush(self, timeout_millis: float) -> bool:
+            time.sleep(timeout_millis / 1000)
+            return True
+
+    inner = _Slow(1.5)
+    exporter = _queued(inner)
+    exporter._queue.push("batch", 1)
+    began = time.monotonic()
+    assert not OtelRuntime(Provider(), exporter, None).force_flush(400)
+    assert time.monotonic() - began < 0.7
+    exporter.shutdown(timeout_millis=0)
+
+
+def test_one_shot_output_includes_drops_from_the_final_flush(monkeypatch, capfdbinary) -> None:
+    class Runtime:
+        def __init__(self, stats: ExporterStats) -> None:
+            self.stats = stats
+
+        def force_flush(self) -> bool:
+            return False
+
+        def shutdown(self) -> None:
+            self.stats.add_dropped(7)
+
+    monkeypatch.setattr(app_module, "start_otel", lambda *_args, stats, **_kwargs: Runtime(stats))
+    config = Config()
+    config.otlp.enabled = True
+    config.prometheus_enabled = True
+    app = app_module.ExporterApp(config)
+    monkeypatch.setattr(app, "_publish", lambda: Snapshot.empty())
+    app.run_once()
+    sys.stdout.flush()
+    assert b"zvm_exporter_samples_dropped_total 7" in capfdbinary.readouterr().out
+
+
+def test_the_identifier_check_reads_names_that_are_not_utf8(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "plain.txt").write_text("fixture")
+    with open(bytes(tmp_path) + b"/valid-\xff.txt", "w") as handle:
+        handle.write("fixture")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    done = subprocess.run(
+        [sys.executable, str(CHECK)], cwd=tmp_path, capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 0, done.stderr
+    assert "checked 2 tracked files" in done.stdout

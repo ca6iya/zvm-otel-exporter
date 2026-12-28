@@ -6,7 +6,7 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,8 +14,8 @@ use zvm_agent::monitor;
 
 #[test]
 fn replay_exports_every_domain_after_a_corrupt_frame() {
-    let dir = std::env::temp_dir().join(format!("zvm-replay-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let scratch = Scratch::new("export");
+    let dir = &scratch.0;
     let mut raw = monitor::synthetic_capture(1);
     let guest = monitor::encode_frame("LINUX1", 2_000_000).unwrap();
     let at = raw.len() - guest.len();
@@ -119,7 +119,62 @@ fn replay_exports_every_domain_after_a_corrupt_frame() {
         value.starts_with("1.0") || value.starts_with("2.0") || value.starts_with("3.0"),
         "corrupt frame was not counted: {value}"
     );
-    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The config a service uses sets an interval. A replay still ends.
+#[test]
+fn replay_with_a_service_config_runs_once() {
+    let scratch = Scratch::new("once");
+    let dir = &scratch.0;
+    let capture = dir.join("capture.bin");
+    std::fs::write(&capture, monitor::synthetic_capture(1)).unwrap();
+    let config = dir.join("agent.conf");
+    std::fs::write(&config, "flush_interval_ms = 50\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zvm-agent"))
+        .arg("--replay")
+        .arg(&capture)
+        .arg("--config")
+        .arg(&config)
+        .arg("--hypfs")
+        .arg(dir.join("no-hypfs"))
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.expect("the replay did not end").success());
+}
+
+/// A new directory that is removed even when the test panics.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("zvm-replay-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 #[test]

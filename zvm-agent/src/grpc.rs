@@ -2297,7 +2297,7 @@ mod tests {
                 endpoint: format!("http://127.0.0.1:{port}"),
                 timeout: Duration::from_millis(350),
                 headers: Vec::new(),
-                ca_file: None,
+                ca: None,
                 protocol: crate::otlp::Protocol::Grpc,
             },
             "{}",

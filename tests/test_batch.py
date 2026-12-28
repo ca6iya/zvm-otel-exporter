@@ -86,7 +86,7 @@ def test_in_flight_batch_does_not_let_the_queue_grow() -> None:
     started = threading.Event()
     release = threading.Event()
 
-    def send(_payload: object) -> None:
+    def send(_payload: object, _budget: float | None) -> None:
         started.set()
         assert release.wait(2)
 
@@ -129,7 +129,7 @@ def test_retries_use_exponential_backoff_until_the_send_succeeds() -> None:
     attempts: list[str] = []
     sleeps: list[float] = []
 
-    def send(payload: object) -> None:
+    def send(payload: object, _budget: float | None) -> None:
         attempts.append(str(payload))
         if len(attempts) < 3:
             raise ConnectionError("collector down")
@@ -185,7 +185,7 @@ def test_local_collector_reset_then_accepts_the_queued_batch() -> None:
     thread.start()
     assert ready.wait(2)
 
-    def send(payload: object) -> None:
+    def send(payload: object, _budget: float | None) -> None:
         body = payload if isinstance(payload, bytes) else str(payload).encode()
         with socket.create_connection(("127.0.0.1", port["n"]), timeout=2) as sock:
             sock.settimeout(2)

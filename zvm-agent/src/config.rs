@@ -15,7 +15,7 @@ use std::time::Duration;
 use crate::error::{Error, Result};
 use crate::histogram::Temporality;
 use crate::monitor::DomainSet;
-use crate::otlp::{self, check_endpoint, ExportTarget, Header, Protocol};
+use crate::otlp::{check_endpoint, CaBundle, ExportTarget, Header, Protocol};
 
 const CONFIG_CAP: usize = 64 * 1024;
 const MAX_INTERVAL_MS: u64 = 86_400_000;
@@ -29,7 +29,7 @@ pub struct AgentSettings {
     pub temporality: Temporality,
     pub domains: DomainSet,
     pub headers: Vec<Header>,
-    pub ca_file: Option<String>,
+    pub ca: Option<CaBundle>,
     pub timeout: Duration,
     pub protocol: Protocol,
     pub max_series: usize,
@@ -44,7 +44,7 @@ impl AgentSettings {
             endpoint,
             timeout: self.timeout,
             headers: self.headers.clone(),
-            ca_file: self.ca_file.clone(),
+            ca: self.ca.clone(),
             protocol: self.protocol,
         })
     }
@@ -65,8 +65,16 @@ pub fn parse_overlay(current: &AgentSettings, text: &str) -> Result<Overlay> {
     let mut settings = current.clone();
     let mut flush_interval_set = false;
     let mut replace_headers = false;
+    let mut ca_set = false;
     for (line_no, raw) in text.lines().enumerate() {
         let line = raw.split('#').next().unwrap_or("").trim();
+        if line.starts_with("header.") && raw.contains('#') {
+            // Cutting the value here would send a different credential.
+            return Err(Error::new(format!(
+                "config line {}: a header line cannot contain '#'; use env:NAME for such a value",
+                line_no + 1
+            )));
+        }
         if line.is_empty() {
             continue;
         }
@@ -106,7 +114,8 @@ pub fn parse_overlay(current: &AgentSettings, text: &str) -> Result<Overlay> {
                 settings.timeout = parse_timeout(value, line_no)?;
             }
             "ca_file" => {
-                settings.ca_file = parse_ca(value, line_no)?;
+                settings.ca = parse_ca(value, line_no)?;
+                ca_set = true;
             }
             "protocol" => {
                 settings.protocol = Protocol::parse(value).ok_or_else(|| {
@@ -159,6 +168,27 @@ pub fn parse_overlay(current: &AgentSettings, text: &str) -> Result<Overlay> {
                 )));
             }
         }
+    }
+    if !ca_set {
+        // The path is unchanged, but the file may hold a renewed certificate.
+        if let Some(ca) = &current.ca {
+            settings.ca = Some(CaBundle::load(&ca.path)?);
+        }
+    }
+    let https = |endpoint: &Option<String>| {
+        endpoint
+            .as_deref()
+            .is_some_and(|url| url.starts_with("https://"))
+    };
+    if https(&current.endpoint)
+        && !https(&settings.endpoint)
+        && !settings.headers.is_empty()
+        && !replace_headers
+    {
+        return Err(Error::new(
+            "the endpoint changes from https:// to http://; list the header.Name lines \
+             to send without TLS, or clear them with 'headers ='",
+        ));
     }
     Ok(Overlay {
         settings,
@@ -225,7 +255,7 @@ fn parse_timeout(value: &str, line_no: usize) -> Result<Duration> {
     Ok(Duration::from_millis(parsed))
 }
 
-fn parse_ca(value: &str, line_no: usize) -> Result<Option<String>> {
+fn parse_ca(value: &str, line_no: usize) -> Result<Option<CaBundle>> {
     if value.is_empty() {
         return Ok(None);
     }
@@ -235,15 +265,9 @@ fn parse_ca(value: &str, line_no: usize) -> Result<Option<String>> {
             line_no + 1
         )));
     }
-    if !Path::new(value).is_file() {
-        return Err(Error::new(format!(
-            "config line {}: CA bundle not found",
-            line_no + 1
-        )));
-    }
-    otlp::validate_ca_bundle(value)
-        .map_err(|err| Error::new(format!("config line {}: {err}", line_no + 1)))?;
-    Ok(Some(value.to_string()))
+    CaBundle::load(value)
+        .map(Some)
+        .map_err(|err| Error::new(format!("config line {}: {err}", line_no + 1)))
 }
 
 fn parse_interval(value: &str, line_no: usize) -> Result<Duration> {
@@ -295,7 +319,7 @@ mod tests {
             temporality: Temporality::Cumulative,
             domains: DomainSet::all(),
             headers: Vec::new(),
-            ca_file: None,
+            ca: None,
             timeout: Duration::from_secs(10),
             protocol: Protocol::Http,
             max_series: 4096,
@@ -417,6 +441,37 @@ header.X-Scope = after
         let cleared = parse_overlay(&overlay.settings, "headers =\n").unwrap();
         assert!(cleared.settings.headers.is_empty());
         assert_eq!(ring.len(), 1);
+    }
+
+    #[test]
+    fn a_hash_in_a_header_value_is_an_error_not_a_shorter_value() {
+        for text in ["header.X-Key = abc#def\n", "header.X-Key = abc # note\n"] {
+            let err = parse_overlay(&base(), text).unwrap_err().to_string();
+            assert!(err.contains("config line 1"), "{err}");
+            assert!(err.contains("env:NAME"), "{err}");
+            assert!(!err.contains("abc"), "{err}");
+        }
+        parse_overlay(&base(), "# header.X-Key = abc\n").unwrap();
+        // The command line has no comments, so the whole value is kept.
+        crate::otlp::Header::parse("X-Key", "abc#def").unwrap();
+        assert_ne!(
+            crate::otlp::Header::parse("X-Key", "abc#def").unwrap(),
+            crate::otlp::Header::parse("X-Key", "abc").unwrap()
+        );
+    }
+
+    #[test]
+    fn headers_do_not_follow_an_endpoint_from_https_to_http() {
+        let mut current = base();
+        current.endpoint = Some("https://collector.example".to_string());
+        current.headers = vec![crate::otlp::Header::parse("X-Scope", "kept").unwrap()];
+        let move_to = |text: &str| parse_overlay(&current, text);
+        let http = "endpoint = http://127.0.0.1:4318\n";
+        assert!(move_to(http).unwrap_err().to_string().contains("https://"));
+        assert!(move_to("endpoint = https://other.example\n").is_ok());
+        assert!(move_to(&format!("{http}headers =\n")).is_ok());
+        let listed = move_to(&format!("{http}header.X-Scope = plain\n")).unwrap();
+        assert_eq!(listed.settings.headers.len(), 1);
     }
 
     #[test]

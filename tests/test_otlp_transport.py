@@ -13,7 +13,15 @@ from pathlib import Path
 import pytest
 
 from zvm_otel_exporter.app import ExporterApp
-from zvm_otel_exporter.config import ConfigError, OtlpConfig, load_config, resolve_headers, validate
+from zvm_otel_exporter.config import (
+    Config,
+    ConfigError,
+    OtlpConfig,
+    load_config,
+    resolve_headers,
+    validate,
+    validate_otlp,
+)
 from zvm_otel_exporter.models import Sample, Snapshot
 from zvm_otel_exporter.otel import SnapshotStore, build_metric_exporter, start_otel
 
@@ -35,6 +43,8 @@ def _write_ca(path: Path) -> None:
             "-nodes",
             "-subj",
             "/CN=test-ca",
+            "-addext",
+            "subjectAltName=DNS:localhost,IP:127.0.0.1",
         ],
         check=True,
         capture_output=True,
@@ -441,6 +451,276 @@ def test_reload_validates_otlp_when_file_disables_otlp_and_rejects_url_credentia
             )
         )
     assert "secret-header-leak" not in str(exc_info.value)
+
+
+def _tls_config(protocol: str, port: int, ca: Path) -> OtlpConfig:
+    return OtlpConfig(
+        enabled=True,
+        protocol=protocol,
+        endpoint=f"https://localhost:{port}",
+        headers={"X-Probe": "tls"},
+        insecure=False,
+        timeout=2,
+        ca_file=str(ca),
+    )
+
+
+def _export(config: OtlpConfig) -> object:
+    from opentelemetry.sdk.metrics.export import MetricsData
+
+    from zvm_otel_exporter.otel import LiveOtlpExporter
+
+    exporter = LiveOtlpExporter(config)
+    try:
+        return exporter.export(MetricsData(resource_metrics=[]))
+    finally:
+        exporter.shutdown()
+
+
+@pytest.mark.parametrize("protocol", ["http", "grpc"])
+def test_tls_requests_trust_only_the_configured_ca(protocol: str, tmp_path: Path) -> None:
+    from opentelemetry.sdk.metrics.export import MetricExportResult
+
+    trusted, other = tmp_path / "trusted.pem", tmp_path / "other.pem"
+    _write_ca(trusted)
+    _write_ca(other)
+    port, seen, stop = (_https_collector if protocol == "http" else _grpcs_collector)(trusted)
+    try:
+        try:
+            refused = _export(_tls_config(protocol, port, other))
+        except OSError:
+            # OpenTelemetry 1.39 raises the certificate error; the queue keeps the batch.
+            refused = MetricExportResult.FAILURE
+        assert refused is MetricExportResult.FAILURE
+        assert seen == []
+        assert _export(_tls_config(protocol, port, trusted)) is MetricExportResult.SUCCESS
+        assert seen == ["tls"]
+    finally:
+        stop()
+
+
+def _https_collector(cert: Path):
+    import ssl
+
+    seen: list[str | None] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            seen.append(self.headers.get("X-Probe"))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, _fmt: str, *_args) -> None:
+            return
+
+    class Server(ThreadingHTTPServer):
+        def handle_error(self, request, client_address) -> None:  # noqa: ANN001
+            return
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, cert.with_suffix(".key"))
+    server = Server(("127.0.0.1", 0), Handler)
+    server.socket = context.wrap_socket(
+        server.socket, server_side=True, do_handshake_on_connect=False
+    )
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def stop() -> None:
+        server.shutdown()
+        server.server_close()
+
+    return server.server_address[1], seen, stop
+
+
+def _grpcs_collector(cert: Path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import grpc
+    from opentelemetry.proto.collector.metrics.v1 import (
+        metrics_service_pb2,
+        metrics_service_pb2_grpc,
+    )
+
+    seen: list[str | None] = []
+
+    class Servicer(metrics_service_pb2_grpc.MetricsServiceServicer):
+        def Export(self, request, context):  # noqa: ANN001, N802
+            del request
+            seen.append(dict(context.invocation_metadata()).get("x-probe"))
+            return metrics_service_pb2.ExportMetricsServiceResponse()
+
+    server = grpc.server(ThreadPoolExecutor(max_workers=2))
+    metrics_service_pb2_grpc.add_MetricsServiceServicer_to_server(Servicer(), server)
+    pair = (cert.with_suffix(".key").read_bytes(), cert.read_bytes())
+    port = server.add_secure_port("127.0.0.1:0", grpc.ssl_server_credentials([pair]))
+    server.start()
+    return port, seen, lambda: server.stop(0).wait()
+
+
+def _otlp_yaml(ca: Path) -> str:
+    return "\n".join(
+        [
+            "feilong:",
+            "  enabled: false",
+            "vmcp:",
+            "  enabled: true",
+            "exporters:",
+            "  prometheus: true",
+            "  otlp: true",
+            "otlp:",
+            "  protocol: grpc",
+            "  endpoint: https://localhost:4317",
+            "  timeout: 1",
+            f"  ca_file: {ca}",
+        ]
+    )
+
+
+def test_reload_gives_both_exporters_the_same_ca_bytes(monkeypatch, tmp_path: Path) -> None:
+    import grpc
+
+    from zvm_otel_exporter.otel import start_logs
+
+    ca, replacement = tmp_path / "ca.pem", tmp_path / "replacement.pem"
+    _write_ca(ca)
+    _write_ca(replacement)
+    path = tmp_path / "exporter.yaml"
+    path.write_text(_otlp_yaml(ca), encoding="utf-8")
+    args = type("Args", (), {"config": str(path)})()
+    config = load_config(args)
+    app = ExporterApp(config, args)
+    app._otel = start_otel(config.otlp, app.store, export_interval_ms=3_600_000)
+    app._logs = start_logs(config.otlp)
+    roots: list[bytes] = []
+    real = grpc.ssl_channel_credentials
+
+    def swap_after_the_first_use(root_certificates=None, **kwargs):  # noqa: ANN001
+        roots.append(root_certificates)
+        ca.write_bytes(replacement.read_bytes())
+        return real(root_certificates=root_certificates, **kwargs)
+
+    before = ca.read_bytes()
+    monkeypatch.setattr(grpc, "ssl_channel_credentials", swap_after_the_first_use)
+    try:
+        app.reload_config()
+    finally:
+        app._otel.shutdown()
+        app._logs.shutdown()
+    assert roots == [before, before]
+
+
+def test_a_replaced_ca_file_has_no_effect_before_a_reload(tmp_path: Path) -> None:
+    from opentelemetry.sdk.metrics.export import MetricExportResult, MetricsData
+
+    from zvm_otel_exporter.otel import LiveOtlpExporter
+
+    ca, other = tmp_path / "ca.pem", tmp_path / "other.pem"
+    _write_ca(ca)
+    _write_ca(other)
+    port, seen, stop = _https_collector(ca)
+    exporter = LiveOtlpExporter(_tls_config("http", port, ca))
+    try:
+        # No connection is open yet, so the first request reads the trust roots.
+        ca.write_bytes(b"not a certificate")
+        result = exporter.export(MetricsData(resource_metrics=[]))
+        assert result is MetricExportResult.SUCCESS
+        ca.write_bytes(other.read_bytes())
+        build_metric_exporter(_tls_config("http", port, ca)).shutdown()
+    finally:
+        exporter.shutdown()
+        stop()
+    assert seen == ["tls"]
+
+
+def test_an_http_retry_sends_the_current_token(monkeypatch) -> None:
+    from opentelemetry.sdk.metrics.export import MetricExportResult, MetricsData
+
+    from zvm_otel_exporter.otel import LiveOtlpExporter
+
+    seen: list[str | None] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            seen.append(self.headers.get("Authorization"))
+            monkeypatch.setenv("TOK", "new")
+            self.send_response(503 if len(seen) == 1 else 200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, _fmt: str, *_args) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("TOK", "old")
+    exporter = LiveOtlpExporter(
+        OtlpConfig(
+            enabled=True,
+            protocol="http",
+            endpoint=f"http://127.0.0.1:{server.server_address[1]}",
+            headers={"Authorization": "bearer-env:TOK"},
+            timeout=8,
+        )
+    )
+    try:
+        result = exporter.export(MetricsData(resource_metrics=[]))
+    finally:
+        exporter.shutdown()
+        server.shutdown()
+        server.server_close()
+    assert result is MetricExportResult.SUCCESS
+    assert seen == ["Bearer old", "Bearer new"]
+
+
+@pytest.mark.parametrize(
+    "endpoint", ["http://[::1", "[::1", "https://collector:port", "http://collector:99999"]
+)
+def test_a_malformed_endpoint_is_a_config_error(endpoint: str) -> None:
+    errors = validate_otlp(OtlpConfig(enabled=True, endpoint=endpoint))
+    assert errors == ["OTLP endpoint has an invalid host or port"]
+
+
+def test_a_ca_path_that_is_too_long_is_a_config_error() -> None:
+    path = "/" + "x" * 256
+    errors = validate_otlp(OtlpConfig(enabled=True, endpoint="localhost:4317", ca_file=path))
+    assert errors == [f"OTLP CA file not found: {path}"]
+
+
+def test_reload_keeps_the_collector_address(tmp_path: Path, caplog) -> None:
+    ca = tmp_path / "ca.pem"
+    _write_ca(ca)
+    path = tmp_path / "exporter.yaml"
+    path.write_text(_otlp_yaml(ca), encoding="utf-8")
+    args = type("Args", (), {"config": str(path)})()
+    config = load_config(args)
+    app = ExporterApp(config, args)
+    app._otel = start_otel(config.otlp, app.store, export_interval_ms=3_600_000)
+    edited = _otlp_yaml(ca).replace("https://localhost:4317", "http://elsewhere.example:4318")
+    path.write_text(edited.replace("timeout: 1", "timeout: 3"), encoding="utf-8")
+    try:
+        with caplog.at_level("WARNING", logger="zvm_otel_exporter.app"):
+            app.reload_config()
+        live = app._otel.live._config
+    finally:
+        app._otel.shutdown()
+    assert (live.endpoint, live.timeout) == ("https://localhost:4317", 3)
+    assert "restart to apply the new OTLP endpoint" in caplog.text
+    assert "elsewhere" not in caplog.text
+
+
+def test_a_failed_reload_logs_the_yaml_line_without_the_text(tmp_path: Path, caplog) -> None:
+    path = tmp_path / "exporter.yaml"
+    path.write_text("feilong:\n  enabled: false\n", encoding="utf-8")
+    args = type("Args", (), {"config": str(path)})()
+    app = ExporterApp(Config(), args)
+    path.write_text("feilong:\n  admin_token: secret-value: [\n", encoding="utf-8")
+    with caplog.at_level("ERROR", logger="zvm_otel_exporter.app"):
+        app.reload_config()
+    assert f"config reload failed for {path} at line 2 (ConfigError)" in caplog.text
+    assert "secret-value" not in caplog.text
 
 
 class _Hold(ThreadingHTTPServer):

@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import inspect
 import logging
+import os
+import ssl
+import tempfile
 import threading
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
-from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import (
@@ -31,11 +34,11 @@ from zvm_otel_exporter.catalog import CATALOG
 from zvm_otel_exporter.config import (
     ConfigError,
     OtlpConfig,
-    require_ca_bundle,
     resolve_headers,
     validate_otlp,
 )
 from zvm_otel_exporter.models import samples_for_export
+from zvm_otel_exporter.transport import OutcomeRecorder, record_grpc, recording_session
 
 log = logging.getLogger(__name__)
 
@@ -67,15 +70,17 @@ class OtelRuntime:
     live: LiveOtlpExporter
 
     def force_flush(self, timeout_millis: int = 10000) -> bool:
+        deadline = time.monotonic() + timeout_millis / 1000
         collected = self.provider.force_flush(timeout_millis=timeout_millis)
-        drained = self.exporter.force_flush(timeout_millis=timeout_millis)
+        remaining = max(0.0, deadline - time.monotonic())
+        drained = self.exporter.force_flush(timeout_millis=remaining * 1000)
         return collected is not False and drained
 
     def shutdown(self) -> None:
         self.provider.shutdown()
 
-    def prepare(self, config: OtlpConfig):
-        return build_metric_exporter(config)
+    def prepare(self, config: OtlpConfig, ca: CaBundle | None = None):
+        return build_metric_exporter(config, ca, self.live.recorder)
 
     def install(self, inner, config: OtlpConfig) -> None:
         """Swap a prepared exporter after the in-flight export returns."""
@@ -106,8 +111,8 @@ class LogRuntime:
     def shutdown(self) -> None:
         self.provider.shutdown()
 
-    def prepare(self, config: OtlpConfig):
-        return build_log_exporter(config)
+    def prepare(self, config: OtlpConfig, ca: CaBundle | None = None):
+        return build_log_exporter(config, ca)
 
     def install(self, inner, config: OtlpConfig) -> None:
         self.live.install(inner, config)
@@ -168,7 +173,8 @@ def start_otel(
     resource_attributes: dict[str, str] | None = None,
     stats: ExporterStats | None = None,
 ) -> OtelRuntime:
-    live = LiveOtlpExporter(config)
+    recorder = OutcomeRecorder()
+    live = LiveOtlpExporter(config, recorder)
     exporter = QueuedMetricExporter(
         live,
         capacity=config.queue_size,
@@ -176,6 +182,7 @@ def start_otel(
         maximum=config.backoff_max,
         timeout_millis=max(1, int(config.timeout * 1000)),
         stats=stats,
+        recorder=recorder,
     )
     reader = PeriodicExportingMetricReader(
         exporter,
@@ -204,8 +211,8 @@ class LiveOtlpExporter(MetricExporter):
     does not drop the queue in front of this exporter.
     """
 
-    def __init__(self, config: OtlpConfig) -> None:
-        inner = build_metric_exporter(config)
+    def __init__(self, config: OtlpConfig, recorder: OutcomeRecorder | None = None) -> None:
+        inner = build_metric_exporter(config, recorder=recorder)
         super().__init__(
             preferred_temporality=getattr(inner, "_preferred_temporality", None),
             preferred_aggregation=getattr(inner, "_preferred_aggregation", None),
@@ -213,6 +220,8 @@ class LiveOtlpExporter(MetricExporter):
         self._lock = threading.Lock()
         self._config = replace(config, headers=dict(config.headers))
         self._inner = inner
+        # The queue reads this recorder, so every replacement must use it too.
+        self.recorder = recorder
 
     def export(self, metrics_data, timeout_millis: float = 10_000, **kwargs):  # noqa: ANN001
         del timeout_millis, kwargs
@@ -270,49 +279,119 @@ class LiveLogExporter:
         _shutdown_quiet(previous)
 
 
-def build_metric_exporter(config: OtlpConfig):
-    """OTLP metric client with resolved headers, timeout, and CA bundle."""
+class CaBundle:
+    """The CA bytes one exporter trusts, read from ``ca_file`` once.
+
+    The HTTP clients take a path and open it for every new connection. They
+    get the path of this private copy, so replacing the configured file has
+    no effect before a reload accepts it. The copy lives as long as the object.
+    """
+
+    def __init__(self, source: str) -> None:
+        try:
+            with open(source, "rb") as handle:
+                self.data = handle.read(_CA_LIMIT + 1)
+        except OSError:
+            raise ConfigError(f"OTLP CA bundle could not be read: {source}") from None
+        if len(self.data) > _CA_LIMIT:
+            raise ConfigError(f"OTLP CA bundle is larger than 1 MiB: {source}")
+        if hasattr(os, "memfd_create"):
+            # In memory, so a read-only container does not need a temporary directory.
+            self._copy = os.fdopen(os.memfd_create("otlp-ca"), "wb")
+            self.path = f"/proc/self/fd/{self._copy.fileno()}"
+        else:
+            self._copy = tempfile.NamedTemporaryFile(prefix="otlp-ca-")  # noqa: SIM115
+            self.path = self._copy.name
+        self._copy.write(self.data)
+        self._copy.flush()
+        try:
+            ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cafile=self.path)
+        except (OSError, ssl.SSLError):
+            raise ConfigError(f"OTLP CA bundle is not a PEM certificate: {source}") from None
+
+
+_CA_LIMIT = 1024 * 1024
+
+
+def read_ca_bundle(config: OtlpConfig) -> CaBundle | None:
+    return CaBundle(config.ca_file) if config.ca_file else None
+
+
+def _http_session(config: OtlpConfig, recorder: OutcomeRecorder | None = None):
+    """A session that resolves the header references for every request.
+
+    One SDK export can send several requests, so a retry also sees a token
+    that changed in the meantime.
+    """
+
+    import requests
+
+    def add_headers(request):  # noqa: ANN001
+        request.headers.update(resolve_headers(config.headers))
+        return request
+
+    session = recording_session(recorder) if recorder else requests.Session()
+    session.auth = add_headers
+    return session
+
+
+def build_metric_exporter(
+    config: OtlpConfig,
+    ca: CaBundle | None = None,
+    recorder: OutcomeRecorder | None = None,
+):
+    """OTLP metric client with resolved headers, timeout, and CA bundle.
+
+    ``ca`` is the bundle the caller already read from ``config.ca_file``.
+    ``recorder`` tells the queue how the collector answered.
+    """
 
     errors = validate_otlp(config)
     if errors:
         raise ConfigError("; ".join(errors))
-    if config.ca_file:
-        require_ca_bundle(config.ca_file)
+    if ca is None:
+        ca = read_ca_bundle(config)
     headers = _transport_headers(resolve_headers(config.headers), config.protocol)
     endpoint = metrics_endpoint(config.endpoint, config.protocol)
     if config.protocol == "grpc":
-        insecure, credentials = _grpc_security(config, endpoint)
-        return GrpcExporter(
+        insecure, credentials = _grpc_security(config, endpoint, ca)
+        exporter = GrpcExporter(
             endpoint=endpoint,
             insecure=insecure,
             credentials=credentials,
             headers=headers or None,
             timeout=config.timeout,
         )
+        if recorder is not None:
+            record_grpc(exporter, recorder)
+        return exporter
     from opentelemetry.exporter.otlp.proto.http.metric_exporter import (
         OTLPMetricExporter as HttpExporter,
     )
 
-    return HttpExporter(
+    exporter = HttpExporter(
         endpoint=endpoint,
         headers=headers or None,
         timeout=config.timeout,
-        certificate_file=config.ca_file or None,
+        certificate_file=ca.path if ca else None,
+        session=_http_session(config, recorder),
     )
+    exporter._zvm_ca = ca  # keeps the private copy open
+    return exporter
 
 
-def build_log_exporter(config: OtlpConfig):
+def build_log_exporter(config: OtlpConfig, ca: CaBundle | None = None):
     errors = validate_otlp(config)
     if errors:
         raise ConfigError("; ".join(errors))
-    if config.ca_file:
-        require_ca_bundle(config.ca_file)
+    if ca is None:
+        ca = read_ca_bundle(config)
     headers = _transport_headers(resolve_headers(config.headers), config.protocol)
     endpoint = logs_endpoint(config.endpoint, config.protocol)
     if config.protocol == "grpc":
         from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
 
-        insecure, credentials = _grpc_security(config, endpoint)
+        insecure, credentials = _grpc_security(config, endpoint, ca)
         return OTLPLogExporter(
             endpoint=endpoint,
             insecure=insecure,
@@ -324,33 +403,24 @@ def build_log_exporter(config: OtlpConfig):
         OTLPLogExporter as HttpLogExporter,
     )
 
-    return HttpLogExporter(
+    exporter = HttpLogExporter(
         endpoint=endpoint,
         headers=headers or None,
         timeout=config.timeout,
-        certificate_file=config.ca_file or None,
+        certificate_file=ca.path if ca else None,
+        session=_http_session(config),
     )
+    exporter._zvm_ca = ca  # keeps the private copy open
+    return exporter
 
 
-def _grpc_security(config: OtlpConfig, endpoint: str):
+def _grpc_security(config: OtlpConfig, endpoint: str, ca: CaBundle | None):
     insecure = config.insecure or endpoint.startswith("http://")
-    if config.ca_file and not insecure:
-        return False, _grpc_credentials(config.ca_file)
+    if ca is not None and not insecure:
+        import grpc
+
+        return False, grpc.ssl_channel_credentials(root_certificates=ca.data)
     return insecure, None
-
-
-def _grpc_credentials(ca_file: str):
-    import grpc
-
-    from zvm_otel_exporter.config import ConfigError
-
-    try:
-        data = Path(ca_file).read_bytes()
-    except OSError:
-        raise ConfigError(f"OTLP CA bundle could not be read: {ca_file}") from None
-    if len(data) > 1024 * 1024:
-        raise ConfigError(f"OTLP CA bundle is larger than 1 MiB: {ca_file}")
-    return grpc.ssl_channel_credentials(root_certificates=data)
 
 
 def _transport_headers(headers: dict[str, str], protocol: str) -> dict[str, str]:
@@ -360,40 +430,15 @@ def _transport_headers(headers: dict[str, str], protocol: str) -> dict[str, str]
 
 
 def _refresh_headers(exporter: object, config: OtlpConfig) -> None:
-    """Point the live client at the current environment values.
+    """Point a gRPC client at the current environment values.
 
     The caller holds the export lock, so a request that has started keeps the
-    headers it already copied. The next request sees this update.
+    headers it already copied. The HTTP session resolves them per request.
     """
 
-    headers = _transport_headers(resolve_headers(config.headers), config.protocol)
-    client = getattr(exporter, "_client", None)
-    client_headers = getattr(client, "_headers", None)
-    if isinstance(client_headers, dict):
-        preserved = {
-            key: value
-            for key, value in client_headers.items()
-            if key.lower() in {"content-type", "user-agent", "content-encoding"}
-        }
-        preserved.update(headers)
-        client._headers = preserved  # type: ignore[union-attr]
-        return
-    session = getattr(exporter, "_session", None)
-    session_headers = getattr(session, "headers", None)
-    if session_headers is not None and hasattr(session_headers, "items"):
-        preserved = {
-            key: value
-            for key, value in session_headers.items()
-            if str(key).lower() in {"content-type", "user-agent", "content-encoding"}
-        }
-        session_headers.clear()
-        session_headers.update(preserved)
-        session_headers.update(headers)
-    current = getattr(exporter, "_headers", None)
-    if isinstance(current, tuple):
+    if config.protocol == "grpc":
+        headers = _transport_headers(resolve_headers(config.headers), config.protocol)
         exporter._headers = tuple(headers.items())  # type: ignore[attr-defined]
-    elif isinstance(current, dict):
-        exporter._headers = dict(headers)  # type: ignore[attr-defined]
 
 
 def _call_shutdown(exporter: object, timeout_millis: float) -> None:
