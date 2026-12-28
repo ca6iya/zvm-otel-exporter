@@ -15,6 +15,7 @@ import os
 import ssl
 import tempfile
 import threading
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from urllib.parse import urlsplit, urlunsplit
@@ -37,6 +38,7 @@ from zvm_otel_exporter.config import (
     validate_otlp,
 )
 from zvm_otel_exporter.models import samples_for_export
+from zvm_otel_exporter.transport import OutcomeRecorder, record_grpc, recording_session
 
 log = logging.getLogger(__name__)
 
@@ -68,15 +70,17 @@ class OtelRuntime:
     live: LiveOtlpExporter
 
     def force_flush(self, timeout_millis: int = 10000) -> bool:
+        deadline = time.monotonic() + timeout_millis / 1000
         collected = self.provider.force_flush(timeout_millis=timeout_millis)
-        drained = self.exporter.force_flush(timeout_millis=timeout_millis)
+        remaining = max(0.0, deadline - time.monotonic())
+        drained = self.exporter.force_flush(timeout_millis=remaining * 1000)
         return collected is not False and drained
 
     def shutdown(self) -> None:
         self.provider.shutdown()
 
     def prepare(self, config: OtlpConfig, ca: CaBundle | None = None):
-        return build_metric_exporter(config, ca)
+        return build_metric_exporter(config, ca, self.live.recorder)
 
     def install(self, inner, config: OtlpConfig) -> None:
         """Swap a prepared exporter after the in-flight export returns."""
@@ -169,7 +173,8 @@ def start_otel(
     resource_attributes: dict[str, str] | None = None,
     stats: ExporterStats | None = None,
 ) -> OtelRuntime:
-    live = LiveOtlpExporter(config)
+    recorder = OutcomeRecorder()
+    live = LiveOtlpExporter(config, recorder)
     exporter = QueuedMetricExporter(
         live,
         capacity=config.queue_size,
@@ -177,6 +182,7 @@ def start_otel(
         maximum=config.backoff_max,
         timeout_millis=max(1, int(config.timeout * 1000)),
         stats=stats,
+        recorder=recorder,
     )
     reader = PeriodicExportingMetricReader(
         exporter,
@@ -205,8 +211,8 @@ class LiveOtlpExporter(MetricExporter):
     does not drop the queue in front of this exporter.
     """
 
-    def __init__(self, config: OtlpConfig) -> None:
-        inner = build_metric_exporter(config)
+    def __init__(self, config: OtlpConfig, recorder: OutcomeRecorder | None = None) -> None:
+        inner = build_metric_exporter(config, recorder=recorder)
         super().__init__(
             preferred_temporality=getattr(inner, "_preferred_temporality", None),
             preferred_aggregation=getattr(inner, "_preferred_aggregation", None),
@@ -214,6 +220,8 @@ class LiveOtlpExporter(MetricExporter):
         self._lock = threading.Lock()
         self._config = replace(config, headers=dict(config.headers))
         self._inner = inner
+        # The queue reads this recorder, so every replacement must use it too.
+        self.recorder = recorder
 
     def export(self, metrics_data, timeout_millis: float = 10_000, **kwargs):  # noqa: ANN001
         del timeout_millis, kwargs
@@ -309,7 +317,7 @@ def read_ca_bundle(config: OtlpConfig) -> CaBundle | None:
     return CaBundle(config.ca_file) if config.ca_file else None
 
 
-def _http_session(config: OtlpConfig):
+def _http_session(config: OtlpConfig, recorder: OutcomeRecorder | None = None):
     """A session that resolves the header references for every request.
 
     One SDK export can send several requests, so a retry also sees a token
@@ -322,15 +330,20 @@ def _http_session(config: OtlpConfig):
         request.headers.update(resolve_headers(config.headers))
         return request
 
-    session = requests.Session()
+    session = recording_session(recorder) if recorder else requests.Session()
     session.auth = add_headers
     return session
 
 
-def build_metric_exporter(config: OtlpConfig, ca: CaBundle | None = None):
+def build_metric_exporter(
+    config: OtlpConfig,
+    ca: CaBundle | None = None,
+    recorder: OutcomeRecorder | None = None,
+):
     """OTLP metric client with resolved headers, timeout, and CA bundle.
 
     ``ca`` is the bundle the caller already read from ``config.ca_file``.
+    ``recorder`` tells the queue how the collector answered.
     """
 
     errors = validate_otlp(config)
@@ -342,13 +355,16 @@ def build_metric_exporter(config: OtlpConfig, ca: CaBundle | None = None):
     endpoint = metrics_endpoint(config.endpoint, config.protocol)
     if config.protocol == "grpc":
         insecure, credentials = _grpc_security(config, endpoint, ca)
-        return GrpcExporter(
+        exporter = GrpcExporter(
             endpoint=endpoint,
             insecure=insecure,
             credentials=credentials,
             headers=headers or None,
             timeout=config.timeout,
         )
+        if recorder is not None:
+            record_grpc(exporter, recorder)
+        return exporter
     from opentelemetry.exporter.otlp.proto.http.metric_exporter import (
         OTLPMetricExporter as HttpExporter,
     )
@@ -358,7 +374,7 @@ def build_metric_exporter(config: OtlpConfig, ca: CaBundle | None = None):
         headers=headers or None,
         timeout=config.timeout,
         certificate_file=ca.path if ca else None,
-        session=_http_session(config),
+        session=_http_session(config, recorder),
     )
     exporter._zvm_ca = ca  # keeps the private copy open
     return exporter

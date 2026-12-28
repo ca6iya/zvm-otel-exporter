@@ -8,7 +8,7 @@ use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PARTIAL: &str = r#"{"partialSuccess":{"rejectedDataPoints":"1"}}"#;
 
@@ -101,6 +101,36 @@ fn one_shot_run_succeeds_quietly_when_everything_is_stored() {
     let (code, stderr) = run_once("200 OK", "{}");
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(stderr, "");
+}
+
+#[test]
+fn a_collection_error_still_flushes_the_queue() {
+    let frames = std::env::temp_dir().join(format!("zvm-agent-gone-{}", std::process::id()));
+    std::fs::write(&frames, "LINUX1 5\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1/metrics", listener.local_addr().unwrap());
+    let child = agent(&endpoint)
+        .args(["--interval", "1", "--backoff-initial-ms", "3000"])
+        .arg("--monitor-file")
+        .arg(&frames)
+        .spawn()
+        .unwrap();
+    // The first export fails, so its batch waits while the next scrape breaks.
+    answer(listener.accept().unwrap().0, "503 Unavailable", "");
+    std::fs::remove_file(&frames).unwrap();
+    let (sender, delivered) = mpsc::channel();
+    thread::spawn(move || {
+        answer(listener.accept().unwrap().0, "200 OK", "{}");
+        let _ = sender.send(Instant::now());
+    });
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        delivered.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "{stderr}"
+    );
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("cannot read"), "{stderr}");
 }
 
 #[test]

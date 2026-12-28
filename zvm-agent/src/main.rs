@@ -226,6 +226,8 @@ fn run(args: Vec<String>) -> Result<()> {
     let mut pause = live.flush_interval;
     let mut next_scrape = Instant::now();
     let mut next_export = Instant::now();
+    let mut retrying = false;
+    let mut failure = None;
     loop {
         if signals::stop_requested() {
             break;
@@ -244,11 +246,23 @@ fn run(args: Vec<String>) -> Result<()> {
                 &mut dispatch_hist,
                 &mut scrape_hist,
             );
+            // An idle export waits for the next scrape, which may now be
+            // sooner. A retry keeps its backoff.
+            if !retrying {
+                next_export = next_export.min(next_scrape);
+            }
         }
         if Instant::now() >= next_scrape {
             let began = Instant::now();
             paths.domains = live.domains;
-            let mut snapshot = snapshot::collect(&paths)?;
+            let mut snapshot = match snapshot::collect(&paths) {
+                Ok(snapshot) => snapshot,
+                Err(err) => {
+                    // Batches from earlier scrapes still get their flush.
+                    failure = Some(err);
+                    break;
+                }
+            };
             let elapsed = began.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
             stats.set_scrape_ns(elapsed);
             let now = snapshot::unix_nanos();
@@ -256,10 +270,14 @@ fn run(args: Vec<String>) -> Result<()> {
                 dispatch_hist.observe(*sample, now);
             }
             scrape_hist.observe(elapsed as f64 / 1_000_000_000.0, now);
-            snapshot.histograms = vec![
-                dispatch_hist.view(live.temporality, now),
-                scrape_hist.view(live.temporality, now),
-            ];
+            if live.domains.processor() {
+                snapshot
+                    .histograms
+                    .push(dispatch_hist.view(live.temporality, now));
+            }
+            snapshot
+                .histograms
+                .push(scrape_hist.view(live.temporality, now));
             unknown_starts.apply(&mut snapshot, now, live.temporality);
             let body = otlp::metrics_json(&snapshot, now, live.temporality);
             if print {
@@ -298,6 +316,7 @@ fn run(args: Vec<String>) -> Result<()> {
                 if progress.exported > 0 {
                     backoff.reset();
                 }
+                retrying = progress.failed;
                 if progress.failed {
                     let delay = backoff.next();
                     next_export = Instant::now() + delay;
@@ -329,7 +348,10 @@ fn run(args: Vec<String>) -> Result<()> {
         )?;
     }
     drop(health_server);
-    Ok(())
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// Print a response that ends a batch without storing all of it. The queue
