@@ -188,8 +188,6 @@ fn run(args: Vec<String>) -> Result<()> {
                 &mut live,
                 &mut pause,
                 &mut next_scrape,
-                &mut next_export,
-                &mut backoff,
                 &mut paths,
                 &mut ring,
                 &mut unknown_starts,
@@ -418,8 +416,6 @@ fn reload_config(
     live: &mut AgentSettings,
     pause: &mut Duration,
     next_scrape: &mut Instant,
-    next_export: &mut Instant,
-    backoff: &mut Backoff,
     paths: &mut Paths,
     ring: &mut Ring,
     unknown_starts: &mut snapshot::UnknownStarts,
@@ -431,6 +427,10 @@ fn reload_config(
         return;
     };
     match config::load_file(Path::new(path), live) {
+        // Queued batches and cumulative counts belong to the first collector.
+        Ok(overlay) if overlay.settings.endpoint != live.endpoint => {
+            eprintln!("zvm-agent: config reload refused: restart to apply the new endpoint");
+        }
         Ok(overlay) => {
             if overlay.settings.temporality != live.temporality {
                 unknown_starts.reset_delta();
@@ -440,10 +440,6 @@ fn reload_config(
             }
             if overlay.settings.flush_interval != live.flush_interval {
                 *next_scrape = Instant::now() + overlay.settings.flush_interval;
-            }
-            if overlay.settings.endpoint != live.endpoint {
-                backoff.reset();
-                *next_export = Instant::now();
             }
             ring.set_capacity(overlay.settings.batch_size);
             *live = overlay.settings;
@@ -527,10 +523,11 @@ Neither input reads /dev/monreader. --monreader is rejected.
 
 OTLP batches sit in a bounded queue. A collector that is down is retried
 with exponential backoff. SIGTERM and SIGINT flush that queue before exit.
-SIGHUP reloads --config (endpoint, batch size, flush interval, temporality,
-and enabled domains) without dropping batches already queued and without
-restarting /healthz. --temporality is cumulative or delta. Histograms use
-explicit buckets. Cumulative is the default.
+SIGHUP reloads --config (batch size, flush interval, temporality, and enabled
+domains) without dropping batches already queued and without restarting
+/healthz. A file with a new endpoint is refused as a whole; restart instead.
+--temporality is cumulative or delta. Histograms use explicit buckets.
+Cumulative is the default.
 
 zvm.linux.cpu.time is /proc/stat. zvm.linux.hypfs.guest.cpu.time is DIAG 2FC.
 zvm.monitor.guest.cpu.time is the fixture or the synthetic frames.

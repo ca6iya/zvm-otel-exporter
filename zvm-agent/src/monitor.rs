@@ -345,7 +345,7 @@ pub fn parse_frames(bytes: &[u8]) -> FrameParse {
                 match decode_guest(frame) {
                     // Version 1 has no checksum, so a frame inside this one
                     // means only a cut-off header was here.
-                    Some(_) if hides_a_frame(bytes, index, index + FRAME_LEN, false) => {
+                    Some(_) if hides_a_frame(bytes, index, index + FRAME_LEN) => {
                         parsed.skipped = parsed.skipped.saturating_add(1);
                         in_junk = true;
                         index += 1;
@@ -386,16 +386,12 @@ pub fn parse_frames(bytes: &[u8]) -> FrameParse {
             index += 1;
             continue;
         }
-        let decoded = decode_v2(frame);
-        // An unknown record may carry any bytes, so only a frame that runs
-        // past its end proves that its length is wrong.
-        let past_end_only = matches!(decoded, V2::Unknown);
-        if hides_a_frame(bytes, index, index + length, past_end_only) {
+        if overlaps_later_frames(bytes, index, index + length) {
             note_junk(&mut parsed.truncated, &mut in_junk);
             index += 1;
             continue;
         }
-        match decoded {
+        match decode_v2(frame) {
             V2::System(sample) => parsed.systems.push(sample),
             V2::Processor(sample) => parsed.processors.push(sample),
             V2::Storage(sample) => parsed.storage.push(sample),
@@ -412,13 +408,25 @@ pub fn parse_frames(bytes: &[u8]) -> FrameParse {
 }
 
 /// Whether an intact known frame starts inside `start..end`.
+fn hides_a_frame(bytes: &[u8], start: usize, end: usize) -> bool {
+    (start + 1..end).any(|at| known_frame_end(bytes, at).is_some())
+}
+
+/// Whether frames that start inside `start..end` lead past `end`.
 ///
-/// A cut-off frame can borrow bytes from the next frame and still look
-/// complete. The checksum is one byte, so it does not rule that out.
-fn hides_a_frame(bytes: &[u8], start: usize, end: usize, past_end_only: bool) -> bool {
-    (start + 1..end)
-        .filter_map(|at| known_frame_end(bytes, at))
-        .any(|stop| !past_end_only || stop > end)
+/// A cut-off frame can borrow bytes from the frames after it and still look
+/// complete, because the checksum is one byte. Those frames then run past its
+/// end. A frame that ends inside is payload that only looks like one.
+fn overlaps_later_frames(bytes: &[u8], start: usize, end: usize) -> bool {
+    (start + 1..end).any(|mut at| {
+        while at < end {
+            match known_frame_end(bytes, at) {
+                Some(next) => at = next,
+                None => return false,
+            }
+        }
+        at > end
+    })
 }
 
 fn known_frame_end(bytes: &[u8], at: usize) -> Option<usize> {
@@ -591,7 +599,8 @@ fn decode_guest(frame: &[u8]) -> Option<MonitorGuest> {
 fn userid_at(frame: &[u8], offset: usize) -> Option<String> {
     let bytes = frame.get(offset..offset + 8)?;
     let text = std::str::from_utf8(bytes).ok()?;
-    let id = text.trim_end();
+    // Spaces only. Other languages disagree about what else is whitespace.
+    let id = text.trim_end_matches(' ');
     if valid_userid(id) {
         Some(id.to_string())
     } else {
@@ -807,6 +816,23 @@ mod tests {
         assert_eq!(parsed.systems[0].cpu_count, 8);
         assert_eq!(parsed.systems[0].utilization, 0.25);
         assert_eq!((parsed.skipped, parsed.truncated), (0, 1));
+    }
+
+    #[test]
+    fn a_payload_that_looks_like_a_frame_stays_payload() {
+        let allocated = 0x0011_a702_1001_0000;
+        let used = 0x0008_0000_0003_d090;
+        let raw = encode_storage(allocated, used, 0xee00_0000);
+        assert!(hides_a_frame(&raw, 0, raw.len()));
+        for tail in [Vec::new(), encode_system(4, 500_000)] {
+            let parsed = parse_frames(&[&raw[..], &tail].concat());
+            assert_eq!(parsed.storage.len(), 1);
+            assert_eq!(parsed.storage[0].allocated_pages, allocated);
+            assert_eq!(parsed.storage[0].used_pages, used);
+            assert_eq!(parsed.systems.len(), usize::from(!tail.is_empty()));
+            assert!(parsed.systems.iter().all(|sample| sample.cpu_count == 4));
+            assert_eq!((parsed.skipped, parsed.truncated), (0, 0));
+        }
     }
 
     #[test]
