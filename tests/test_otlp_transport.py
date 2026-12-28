@@ -334,7 +334,9 @@ def test_reload_waits_until_the_active_export_finishes(monkeypatch) -> None:
 
 def test_env_change_reaches_next_http_request(monkeypatch) -> None:
     from http.server import HTTPServer
+
     from opentelemetry.sdk.metrics.export import MetricsData
+
     from zvm_otel_exporter.otel import LiveOtlpExporter
 
     seen: list[tuple[str | None, str | None]] = []
