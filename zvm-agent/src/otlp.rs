@@ -10,7 +10,8 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{mpsc, Arc};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -448,7 +449,7 @@ fn map_write_error(https: bool) -> impl Fn(std::io::Error) -> Error {
 }
 
 fn accept_response(response: &[u8]) -> Result<()> {
-    let truncated = response.len() == RESPONSE_CAP as usize;
+    let truncated = is_truncated(response);
     let response = String::from_utf8_lossy(response);
     let status = response.split_whitespace().nth(1).unwrap_or("0");
     let code = if status.len() == 3 && status.bytes().all(|b| b.is_ascii_digit()) {
@@ -579,6 +580,11 @@ fn read_response(stream: &mut dyn Read) -> Result<Vec<u8>> {
 
 const RESPONSE_CAP: u64 = 8192;
 
+/// Whether the read stopped at the cap before the end of the response.
+fn is_truncated(response: &[u8]) -> bool {
+    response.len() == RESPONSE_CAP as usize && !response_complete(response)
+}
+
 /// Whether the whole response has arrived, by its own framing. A collector
 /// that answers and then resets the connection has still answered.
 fn response_complete(response: &[u8]) -> bool {
@@ -623,20 +629,42 @@ fn chunks_complete(mut body: &[u8]) -> bool {
     }
 }
 
+type Addresses = Option<Vec<SocketAddr>>;
+
+/// A lookup that outlived the export that started it, with its `host:port`.
+type Stalled = Mutex<Option<(String, Receiver<Addresses>)>>;
+
+static STALLED_LOOKUP: Stalled = Mutex::new(None);
+
 /// Runs a name lookup for at most `timeout`. The system call has no deadline
-/// of its own, so a stalled lookup is left behind on its thread.
-fn resolve_within<F>(timeout: Duration, lookup: F) -> Option<Vec<SocketAddr>>
+/// of its own, so a stalled lookup stays on its thread. The next export for
+/// the same target waits for that one instead of starting another.
+fn resolve_within<F>(stalled: &Stalled, target: &str, timeout: Duration, lookup: F) -> Addresses
 where
-    F: FnOnce() -> Option<Vec<SocketAddr>> + Send + 'static,
+    F: FnOnce() -> Addresses + Send + 'static,
 {
-    let (sender, receiver) = mpsc::channel();
-    thread::Builder::new()
-        .name("otlp-resolve".to_string())
-        .spawn(move || {
-            let _ = sender.send(lookup());
-        })
-        .ok()?;
-    receiver.recv_timeout(timeout).ok().flatten()
+    let left = stalled.lock().ok()?.take_if(|(name, _)| name == target);
+    let receiver = match left {
+        Some((_, receiver)) => receiver,
+        None => {
+            let (sender, receiver) = mpsc::channel();
+            thread::Builder::new()
+                .name("otlp-resolve".to_string())
+                .spawn(move || {
+                    let _ = sender.send(lookup());
+                })
+                .ok()?;
+            receiver
+        }
+    };
+    match receiver.recv_timeout(timeout) {
+        Ok(found) => found,
+        Err(RecvTimeoutError::Timeout) => {
+            *stalled.lock().ok()? = Some((target.to_string(), receiver));
+            None
+        }
+        Err(RecvTimeoutError::Disconnected) => None,
+    }
 }
 
 fn connect_timeout(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
@@ -645,7 +673,8 @@ fn connect_timeout(host: &str, port: u16, timeout: Duration) -> Result<TcpStream
         Ok(ip) => vec![SocketAddr::new(ip, port)],
         Err(_) => {
             let name = host.to_string();
-            resolve_within(timeout, move || {
+            let target = format!("{host}:{port}");
+            resolve_within(&STALLED_LOOKUP, &target, timeout, move || {
                 Some((name.as_str(), port).to_socket_addrs().ok()?.collect())
             })
             .ok_or_else(|| Error::new(format!("cannot resolve {host}:{port}")))?
@@ -907,13 +936,35 @@ mod tests {
     fn a_stalled_name_lookup_ends_at_the_deadline() {
         let (release, stalled) = mpsc::channel::<()>();
         let began = Instant::now();
-        let found = resolve_within(Duration::from_millis(50), move || {
+        let slot = Stalled::default();
+        let address: SocketAddr = "127.0.0.1:4318".parse().unwrap();
+        let found = resolve_within(&slot, "a:1", Duration::from_millis(50), move || {
             let _ = stalled.recv();
-            Some(Vec::new())
+            Some(vec![address])
         });
         assert!(found.is_none());
         assert!(began.elapsed() < Duration::from_secs(2));
+        // The next export takes over the same lookup and starts no other one.
+        let again = || -> Addresses { panic!("a second lookup was started") };
+        assert!(resolve_within(&slot, "a:1", Duration::from_millis(50), again).is_none());
         drop(release);
+        let found = resolve_within(&slot, "a:1", Duration::from_secs(5), again);
+        assert_eq!(found, Some(vec![address]));
+        // It has answered, so the export after that looks the name up again.
+        let fresh = resolve_within(&slot, "a:1", Duration::from_secs(5), || Some(Vec::new()));
+        assert_eq!(fresh, Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_complete_response_that_fills_the_buffer_is_not_truncated() {
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: ";
+        let length = RESPONSE_CAP as usize - head.len() - "8000\r\n\r\n".len();
+        let full = format!("{head}{length}\r\n\r\n{}", " ".repeat(length));
+        assert_eq!(full.len(), RESPONSE_CAP as usize);
+        assert!(!is_truncated(full.as_bytes()));
+        let longer = full.replace(&length.to_string(), "9000");
+        assert_eq!(longer.len(), RESPONSE_CAP as usize);
+        assert!(is_truncated(longer.as_bytes()));
     }
 
     #[test]

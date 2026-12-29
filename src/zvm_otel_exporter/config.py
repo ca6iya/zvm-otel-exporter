@@ -995,7 +995,10 @@ def _header_name_bad(name: str) -> bool:
 
 
 def _header_value_bad(value: str) -> bool:
-    return not value.strip() or len(value) > 4096 or any(char in value for char in "\r\n\0")
+    # requests refuses a leading space with an error that repeats the value.
+    if not value.strip() or value[0].isspace():
+        return True
+    return len(value) > 4096 or any(char in value for char in "\r\n\0")
 
 
 def parse_headers(raw: str) -> dict[str, str]:
