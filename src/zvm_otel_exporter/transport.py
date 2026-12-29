@@ -76,6 +76,9 @@ def recording_session(recorder: OutcomeRecorder):
     Requests go through the session the SDK would use without this one: the
     credential provider's, when an operator configured it, or a plain one. A
     provider that cannot be loaded raises, as it does in the SDK.
+
+    A redirect is an error: a second request would not keep to the deadline,
+    and the SDK counts a 3xx answer as a delivered batch.
     """
 
     import requests
@@ -101,8 +104,13 @@ def recording_session(recorder: OutcomeRecorder):
             kwargs["headers"] = {**self.headers, **(kwargs.get("headers") or {})}
             kwargs.setdefault("verify", self.verify)
             kwargs.setdefault("cert", self.cert)
+            kwargs["allow_redirects"] = False
             response = selected.request(method, url, **kwargs)
-            recorder.http(response.status_code, response.content)
+            status = response.status_code
+            recorder.http(status, response.content)
+            if 300 <= status < 400:
+                response.close()
+                raise requests.TooManyRedirects(f"OTLP redirect refused (HTTP {status})")
             return response
 
         def close(self) -> None:
