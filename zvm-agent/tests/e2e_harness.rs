@@ -6,7 +6,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -256,7 +256,7 @@ fn failed_reload_preserves_the_exporter() {
     let capture = dir.join("capture.bin");
     std::fs::write(&capture, monitor::synthetic_capture(1)).unwrap();
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let child = Command::new(env!("CARGO_BIN_EXE_zvm-agent"))
+    let agent = Command::new(env!("CARGO_BIN_EXE_zvm-agent"))
         .arg("--config")
         .arg(&config)
         .arg("--replay")
@@ -273,6 +273,7 @@ fn failed_reload_preserves_the_exporter() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let mut agent = Agent(Some(agent));
     wait_for(&auths, "Bearer alpha-token");
     std::fs::write(
         &config,
@@ -285,7 +286,7 @@ fn failed_reload_preserves_the_exporter() {
     .unwrap();
     assert!(
         Command::new("kill")
-            .args(["-HUP", &child.id().to_string()])
+            .args(["-HUP", &agent.id().to_string()])
             .status()
             .expect("kill -HUP must run")
             .success(),
@@ -296,13 +297,13 @@ fn failed_reload_preserves_the_exporter() {
     wait_for(&auths, "Bearer beta-token");
     assert!(
         Command::new("kill")
-            .args(["-TERM", &child.id().to_string()])
+            .args(["-TERM", &agent.id().to_string()])
             .status()
             .expect("kill -TERM must run")
             .success(),
         "kill -TERM failed"
     );
-    let output = child.wait_with_output().unwrap();
+    let output = agent.output();
     stop.store(true, Ordering::SeqCst);
     let _ = TcpListener::bind("127.0.0.1:0");
     let _ = server.join();
@@ -469,7 +470,7 @@ fn series_cap_drops_and_metrics_reload_toggle_update_health_endpoint() {
     let capture = dir.join("capture.bin");
     std::fs::write(&capture, monitor::synthetic_capture(1)).unwrap();
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let child = Command::new(env!("CARGO_BIN_EXE_zvm-agent"))
+    let agent = Command::new(env!("CARGO_BIN_EXE_zvm-agent"))
         .arg("--config")
         .arg(&config)
         .arg("--replay")
@@ -488,6 +489,7 @@ fn series_cap_drops_and_metrics_reload_toggle_update_health_endpoint() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let mut agent = Agent(Some(agent));
     let addr: std::net::SocketAddr = format!("127.0.0.1:{health_port}").parse().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -514,7 +516,7 @@ fn series_cap_drops_and_metrics_reload_toggle_update_health_endpoint() {
     std::fs::write(&config, "max_series = 1\nmetrics = true\n").unwrap();
     assert!(
         Command::new("kill")
-            .args(["-HUP", &child.id().to_string()])
+            .args(["-HUP", &agent.id().to_string()])
             .status()
             .expect("kill -HUP must run")
             .success(),
@@ -537,19 +539,41 @@ fn series_cap_drops_and_metrics_reload_toggle_update_health_endpoint() {
     }
     assert!(
         Command::new("kill")
-            .args(["-TERM", &child.id().to_string()])
+            .args(["-TERM", &agent.id().to_string()])
             .status()
             .expect("kill -TERM must run")
             .success(),
         "kill -TERM failed"
     );
-    let _ = child.wait_with_output().unwrap();
+    let _ = agent.output();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(after.contains("200 OK"), "after was {after}");
     assert!(
         !after.contains("zvm_exporter_samples_dropped_total 0\n"),
         "expected dropped samples > 0 under max_series=1, got:\n{after}"
     );
+}
+
+/// A running agent that ends with the test, also when the test panics.
+struct Agent(Option<Child>);
+
+impl Agent {
+    fn id(&self) -> u32 {
+        self.0.as_ref().unwrap().id()
+    }
+
+    fn output(&mut self) -> Output {
+        self.0.take().unwrap().wait_with_output().unwrap()
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 fn sample_json() -> String {

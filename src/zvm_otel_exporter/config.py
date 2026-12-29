@@ -1055,7 +1055,11 @@ def _config_bool(value: object, name: str) -> bool:
 
 def _whole_number(value: Any, name: str) -> int:
     try:
-        return int(value)
+        number = int(value)
+        # YAML can give true or 1.5, which int() would accept.
+        if isinstance(value, bool) or (isinstance(value, float) and value != number):
+            raise ValueError
+        return number
     except (TypeError, ValueError, OverflowError):
         raise ConfigError(f"{name} must be a whole number") from None
 

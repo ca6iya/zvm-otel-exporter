@@ -48,31 +48,25 @@ _VARIABLE_LABELS = frozenset({"zvm.guest.id", "zvm.device.id", "zvm.volume.name"
 
 
 def cap_series(snapshot: Snapshot, max_series: int) -> tuple[Snapshot, int]:
-    """Keep at most ``max_series`` samples.
+    """Keep at most ``max_series`` guest, device, and volume samples.
 
-    Guest, device, and volume series are the ones that grow with user and DASD
-    ids. Those are dropped first. The return value is the capped snapshot and
-    how many samples were omitted.
+    Those are the series that grow with user and DASD ids. The others, such as
+    the exporter's own health, are always kept and do not count. The return
+    value is the capped snapshot and how many samples were omitted.
     """
 
-    samples = list(snapshot.samples)
-    if max_series < 1 or len(samples) <= max_series:
-        return snapshot, 0
     steady: list[Sample] = []
     variable: list[Sample] = []
-    for sample in samples:
+    for sample in snapshot.samples:
         if _VARIABLE_LABELS.intersection(sample.attributes):
             variable.append(sample)
         else:
             steady.append(sample)
+    if max_series < 1 or len(variable) <= max_series:
+        return snapshot, 0
     # Collection order can change between scrapes; the kept series must not.
     variable.sort(key=lambda sample: (sample.name, sorted(sample.attributes.items())))
-    room = max(0, max_series - len(steady))
-    omitted = variable[room:]
-    kept = steady + variable[:room]
-    if len(kept) > max_series:
-        omitted.extend(kept[max_series:])
-        kept = kept[:max_series]
+    kept = steady + variable[:max_series]
     capped = Snapshot(
         samples=tuple(kept),
         up=snapshot.up,
@@ -81,7 +75,7 @@ def cap_series(snapshot: Snapshot, max_series: int) -> tuple[Snapshot, int]:
         vmcp_cached_at=snapshot.vmcp_cached_at,
         clock=snapshot.clock,
     )
-    return capped, len(omitted)
+    return capped, len(variable) - max_series
 
 
 def samples_for_export(snapshot: Snapshot) -> tuple[Sample, ...]:

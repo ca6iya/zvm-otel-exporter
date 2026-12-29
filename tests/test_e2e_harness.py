@@ -153,11 +153,22 @@ def test_the_capped_series_do_not_depend_on_collection_order() -> None:
     assert kept == {("G0", "G1")}
 
 
+def test_the_cap_keeps_the_exporter_health_and_other_fixed_series() -> None:
+    fixed = [Sample("zvm.exporter.up", 0.0, {}), Sample("zvm.exporter.scrape.stale", 1.0, {})]
+    fixed += [Sample("zvm.ssi.member.state", 1.0, {"zvm.ssi.member": n}) for n in ("A", "B")]
+    guests = [Sample("zvm.guest.power.state", 1.0, {"zvm.guest.id": f"G{n}"}) for n in range(3)]
+    snapshot = Snapshot(samples=(*guests, *fixed), up=False, stale=True, scraped_at=1)
+    capped, omitted = cap_series(snapshot, 1)
+    assert omitted == 2
+    assert capped.samples == (*fixed, guests[0])
+
+
+@pytest.mark.parametrize("value", ["many", "true", "100.9", ".inf"])
 def test_a_max_series_that_is_not_a_number_is_a_config_error(
-    monkeypatch, tmp_path: Path, capsys
+    monkeypatch, tmp_path: Path, capsys, value: str
 ) -> None:
     config = tmp_path / "config.yaml"
-    config.write_text("feilong:\n  enabled: false\nmax_series: many\n", encoding="utf-8")
+    config.write_text(f"feilong:\n  enabled: false\nmax_series: {value}\n", encoding="utf-8")
     assert main(["--config", str(config), "--validate-config"]) == 2
     assert "max_series must be a whole number" in capsys.readouterr().err
     monkeypatch.setenv("ZVM_EXPORTER_MAX_SERIES", "many")
@@ -340,8 +351,8 @@ def test_openmetrics_and_the_series_cap() -> None:
         Snapshot(samples=tuple(samples), up=True, stale=False, scraped_at=1),
         3,
     )
-    assert omitted == 4
-    assert len(snapshot.samples) == 3
+    assert omitted == 3
+    assert len(snapshot.samples) == 4
     assert snapshot.samples[0].name == "zvm.host.info"
     store = SnapshotStore()
     store.update(snapshot)
