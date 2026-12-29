@@ -155,6 +155,30 @@ fn a_reload_does_not_move_batches_to_another_collector() {
 }
 
 #[test]
+fn a_refused_endpoint_leaves_the_other_settings_alone() {
+    let frames = scratch("refused-frames");
+    std::fs::write(&frames, encode_processor(0, 200_000, 800)).unwrap();
+    let (first, first_posts) = collector("200 OK");
+    let (second, second_posts) = collector("200 OK");
+    let text = |endpoint: &str, domains: &str| {
+        format!("endpoint = {endpoint}\nflush_interval_ms = 1000\ndomains = {domains}\n")
+    };
+    let agent = Agent::start(
+        "refused",
+        &text(&first, "storage"),
+        &["--monitor-frames", frames.to_str().unwrap()],
+    );
+    let next = || first_posts.recv_timeout(Duration::from_secs(10)).unwrap().1;
+    next();
+    agent.reload(&text(&second, "processor"));
+    // The first of these may have started before the reload.
+    let changed = (0..3).any(|_| next().contains("zvm.monitor.dispatch.latency"));
+    let _ = std::fs::remove_file(&frames);
+    assert!(!changed);
+    assert!(second_posts.try_recv().is_err());
+}
+
+#[test]
 fn a_reload_changes_the_exported_domains() {
     let frames = scratch("domain-frames");
     std::fs::write(&frames, encode_processor(0, 200_000, 800)).unwrap();

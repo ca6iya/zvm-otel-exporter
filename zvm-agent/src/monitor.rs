@@ -416,8 +416,12 @@ fn hides_a_frame(bytes: &[u8], start: usize, end: usize) -> bool {
 ///
 /// A cut-off frame can borrow bytes from the frames after it and still look
 /// complete, because the checksum is one byte. Those frames then run past its
-/// end. A frame that ends inside is payload that only looks like one.
+/// end. A frame that ends inside is payload that only looks like one, and so is
+/// one that runs past an `end` where the next intact frame starts.
 fn overlaps_later_frames(bytes: &[u8], start: usize, end: usize) -> bool {
+    if known_frame_end(bytes, end).is_some() {
+        return false;
+    }
     (start + 1..end).any(|mut at| {
         while at < end {
             match known_frame_end(bytes, at) {
@@ -884,6 +888,21 @@ mod tests {
             assert!(parsed.systems.iter().all(|sample| sample.cpu_count == 4));
             assert_eq!((parsed.skipped, parsed.truncated), (0, 0));
         }
+    }
+
+    #[test]
+    fn a_payload_that_borrows_from_the_next_frame_stays_payload() {
+        // The payload and the first byte of the next frame look like a frame.
+        let raw = encode_storage(0xab00_0000_0000_11a7, 0x0210_0100_0000_0000, 0);
+        let next = encode_system(8, 250_000);
+        let both = [raw.as_slice(), next.as_slice()].concat();
+        assert_eq!(known_frame_end(&both, 13), Some(raw.len() + 1));
+        let parsed = parse_frames(&both);
+        assert_eq!(parsed.storage.len(), 1);
+        assert_eq!(parsed.storage[0].allocated_pages, 0xab00_0000_0000_11a7);
+        assert_eq!(parsed.systems.len(), 1);
+        assert_eq!(parsed.systems[0].cpu_count, 8);
+        assert_eq!((parsed.skipped, parsed.truncated), (0, 0));
     }
 
     #[test]

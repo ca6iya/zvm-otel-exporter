@@ -183,9 +183,12 @@ def _hides_a_frame(data: bytes, start: int, end: int) -> bool:
 def _overlaps_later_frames(data: bytes, start: int, end: int) -> bool:
     """Whether frames that start inside start..end lead past end.
 
-    A frame that ends inside is payload that only looks like one.
+    A frame that ends inside is payload that only looks like one, and so is one
+    that runs past an end where the next intact frame starts.
     """
 
+    if _known_frame_end(data, end) is not None:
+        return False
     for first in range(start + 1, end):
         at: int | None = first
         while at is not None and at < end:

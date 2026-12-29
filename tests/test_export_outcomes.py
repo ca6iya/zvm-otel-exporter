@@ -30,7 +30,7 @@ from zvm_otel_exporter.config import Config, OtlpConfig
 from zvm_otel_exporter.models import Sample, Snapshot
 from zvm_otel_exporter.otel import OtelRuntime, SnapshotStore, start_otel
 
-HTTP_STATUS = {"ok": 200, "partial": 200, "refuse": 400, "busy": 503}
+HTTP_STATUS = {"ok": 200, "partial": 200, "refuse": 400, "busy": 503, "redirect": 307}
 CHECK = Path(__file__).parents[1] / ".github/scripts/check-local-identifiers.py"
 
 
@@ -48,8 +48,11 @@ def _http(answers: list[str], seen: list[dict[str, str]] | None = None):
             if seen is not None:
                 seen.append({name.lower(): value for name, value in self.headers.items()})
             answer = answers.pop(0)
-            body = b"" if answer in ("refuse", "busy") else _response(answer).SerializeToString()
-            self.send_response(HTTP_STATUS[answer])
+            status = HTTP_STATUS[answer]
+            body = _response(answer).SerializeToString() if status == 200 else b""
+            self.send_response(status)
+            if answer == "redirect":
+                self.send_header("Location", "/again")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -132,6 +135,13 @@ def test_a_refused_batch_does_not_block_the_next_one(protocol: str, caplog) -> N
     assert (stats.samples_dropped, stats.samples_exported, stats.buffer_depth) == (3, 3, 0)
     reason = "HTTP 400" if protocol == "http" else "gRPC INVALID_ARGUMENT"
     assert f"OTLP export refused ({reason}); dropped 3 samples" in caplog.text
+
+
+def test_a_redirect_is_refused_and_not_followed(caplog) -> None:
+    stats, left = _export("http", ["redirect", "ok"], batches=1)
+    assert left == ["ok"]
+    assert (stats.samples_dropped, stats.samples_exported, stats.buffer_depth) == (3, 0, 0)
+    assert "OTLP export refused (HTTP 307); dropped 3 samples" in caplog.text
 
 
 @pytest.mark.parametrize("protocol", ["http", "grpc"])
