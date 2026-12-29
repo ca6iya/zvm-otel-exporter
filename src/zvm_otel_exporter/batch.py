@@ -457,7 +457,12 @@ class QueuedMetricExporter(MetricExporter):
         recorder = self._recorder
         if recorder is not None:
             recorder.begin(timeout)
-        result = self._inner.export(payload, timeout_millis=timeout * 1000.0)
+        try:
+            result = self._inner.export(payload, timeout_millis=timeout * 1000.0)
+        except Exception:
+            if recorder is not None and recorder.refusal is not None:
+                raise ExportRefused(recorder.refusal) from None
+            raise
         if result == MetricExportResult.SUCCESS:
             return recorder.rejected if recorder is not None else 0
         if recorder is not None:
