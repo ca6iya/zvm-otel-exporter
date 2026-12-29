@@ -133,8 +133,10 @@ def exporter_session(
                 response.close()
                 raise requests.TooManyRedirects(f"OTLP redirect refused (HTTP {status})")
             if status >= 400:
-                # Older SDKs log this body, and a collector may echo a header in it.
+                # SDKs log the body or the reason, and a collector may echo a
+                # header in either.
                 response._content = b""
+                response.reason = f"HTTP {status}"
             return response
 
         def close(self) -> None:

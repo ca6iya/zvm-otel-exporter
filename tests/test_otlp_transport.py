@@ -691,13 +691,16 @@ def test_a_credential_provider_keeps_its_own_authentication(monkeypatch, signal:
 
 
 def _http_server(answer):  # noqa: ANN001, ANN202
-    """``answer`` gets the request headers and returns status, headers, body."""
+    """``answer`` gets the request headers and returns status, headers, body.
+
+    The status is a number, or a number and a reason phrase.
+    """
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
             self.rfile.read(int(self.headers.get("Content-Length", "0")))
             status, headers, body = answer(self.headers)
-            self.send_response(status)
+            self.send_response(*(status if isinstance(status, tuple) else (status,)))
             for name, value in headers.items():
                 self.send_header(name, value)
             self.send_header("Content-Length", str(len(body)))
@@ -774,12 +777,16 @@ def test_a_redirected_batch_is_dropped_not_reported_as_sent() -> None:
     assert stats.samples_dropped >= 1
 
 
-def test_an_error_body_is_not_logged(caplog) -> None:
+def test_an_error_body_or_reason_is_not_logged(caplog) -> None:
     from opentelemetry.sdk.metrics.export import MetricExportResult, MetricsData
 
     from zvm_otel_exporter.otel import LiveOtlpExporter
 
-    server, url = _http_server(lambda headers: (400, {}, headers.get("X-Fixture-Key", "").encode()))
+    def echo(headers):  # noqa: ANN001, ANN202
+        value = headers.get("X-Fixture-Key", "")
+        return (400, value), {}, value.encode()
+
+    server, url = _http_server(echo)
     exporter = LiveOtlpExporter(
         OtlpConfig(
             enabled=True, protocol="http", endpoint=url, headers={"X-Fixture-Key": "echoed-value"}
@@ -953,6 +960,37 @@ def test_reload_refuses_a_new_collector_address(tmp_path: Path, caplog) -> None:
     assert "X-New" not in live.headers
     assert "reload refused; restart to apply the new OTLP endpoint" in caplog.text
     assert "elsewhere" not in caplog.text
+
+
+def test_reload_refuses_a_header_value_with_a_leading_space(tmp_path: Path, caplog) -> None:
+    from opentelemetry.sdk.metrics.export import MetricExportResult, MetricsData
+
+    server, url = _http_server(lambda _headers: (200, {}, b""))
+    path = tmp_path / "exporter.yaml"
+    text = (
+        "feilong:\n  enabled: false\nvmcp:\n  enabled: true\n"
+        "exporters:\n  otlp: true\notlp:\n  protocol: http\n"
+        f"  endpoint: {url}\n  headers:\n    X-Fixture-Key: "
+    )
+    path.write_text(f"{text}first-value\n", encoding="utf-8")
+    args = type("Args", (), {"config": str(path)})()
+    config = load_config(args)
+    app = ExporterApp(config, args)
+    app._otel = start_otel(config.otlp, app.store, export_interval_ms=3_600_000)
+    path.write_text(f"{text}' second-value'\n", encoding="utf-8")
+    try:
+        app.reload_config()
+        live = app._otel.live
+        result = live.export(MetricsData(resource_metrics=[]))
+        headers = dict(live._config.headers)
+    finally:
+        app._otel.shutdown()
+        server.shutdown()
+        server.server_close()
+    assert headers == {"X-Fixture-Key": "first-value"}
+    assert result is MetricExportResult.SUCCESS
+    assert "config reload failed" in caplog.text
+    assert "second-value" not in caplog.text
 
 
 def test_a_failed_reload_logs_the_yaml_line_without_the_text(tmp_path: Path, caplog) -> None:
