@@ -315,6 +315,14 @@
       "truncated": 0,
       "unknown": 1,
       "expect": "zvm.monitor.paging.allocated=12321848580485681152 zvm.monitor.paging.used=148619887214854144 zvm.monitor.paging.rate=0 zvm.monitor.paging.utilization=0.012061492741456502"
+    },
+    {
+      "name": "cut-header-before-unknown",
+      "hex": "0011a702100100000008000000030009a7027e090000db",
+      "skipped": 0,
+      "truncated": 1,
+      "unknown": 1,
+      "expect": ""
     }
   ]
 }

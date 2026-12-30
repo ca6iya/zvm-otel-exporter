@@ -964,6 +964,32 @@ def test_a_grpc_error_text_is_not_logged(monkeypatch, caplog, signal: str, code:
     assert "echoed-value" not in caplog.text
 
 
+@pytest.mark.parametrize("signal", ["metrics", "logs"])
+@pytest.mark.parametrize("bad", ["\x01", "\x7f", "\u00e9"])
+def test_a_token_that_grpc_does_not_allow_is_not_logged(monkeypatch, signal: str, bad: str) -> None:
+    from opentelemetry.sdk.metrics.export import MetricsData
+
+    from zvm_otel_exporter.otel import LiveLogExporter, LiveOtlpExporter
+
+    monkeypatch.setenv("TOK", f"secret{bad}value")
+    config = OtlpConfig(
+        enabled=True,
+        protocol="grpc",
+        endpoint="http://127.0.0.1:9",
+        headers={"Authorization": "bearer-env:TOK"},
+        insecure=True,
+        timeout=1,
+    )
+    metrics = signal == "metrics"
+    exporter = LiveOtlpExporter(config) if metrics else LiveLogExporter(config)
+    try:
+        with pytest.raises(ValueError) as caught:
+            exporter.export(MetricsData(resource_metrics=[]) if metrics else [])
+    finally:
+        exporter.shutdown()
+    assert str(caught.value) == "OTLP header authorization has a character that gRPC does not allow"
+
+
 def test_a_grpc_error_keeps_the_retry_delay() -> None:
     import grpc
 
@@ -1200,6 +1226,22 @@ def test_a_stop_cancels_a_reload_that_waits_for_an_export(monkeypatch, tmp_path:
     assert live._inner is working
     assert live._config.timeout == 2
     assert built[0]._shutdown
+
+
+def test_a_stop_cancels_a_reload_when_the_export_ends_first(tmp_path: Path) -> None:
+    app, path = _started_app(tmp_path)
+    live = app._otel.live
+    working = live._inner
+    path.write_text(_OTLP_HTTP_YAML.format(timeout=3), encoding="utf-8")
+    app.stop.set()  # and no export holds the lock
+    try:
+        app.reload_config()
+        assert live._inner is working
+        assert live._config.timeout == 2
+        assert live._lock.acquire(timeout=1)
+        live._lock.release()
+    finally:
+        app._otel.shutdown()
 
 
 def test_a_failed_reload_logs_the_yaml_line_without_the_text(tmp_path: Path, caplog) -> None:

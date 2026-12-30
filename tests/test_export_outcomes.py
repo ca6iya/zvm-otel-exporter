@@ -146,8 +146,15 @@ def test_a_redirect_is_refused_and_not_followed(caplog) -> None:
     assert "OTLP export refused (HTTP 307); dropped 3 samples" in caplog.text
 
 
-@pytest.mark.parametrize("framing", ["Content-Length: 1000", "Connection: close"])
-def test_a_slow_response_body_does_not_outlast_the_deadline(framing: str) -> None:
+@pytest.mark.parametrize(
+    "head",
+    [
+        "200 OK\r\nContent-Length: 1000",
+        "200 OK\r\nConnection: close",
+        "307 Moved\r\nLocation: /other\r\nContent-Length: 1000",
+    ],
+)
+def test_a_slow_response_body_does_not_outlast_the_deadline(head: str) -> None:
     listener = socket.create_server(("127.0.0.1", 0))
     stop = threading.Event()
 
@@ -155,7 +162,7 @@ def test_a_slow_response_body_does_not_outlast_the_deadline(framing: str) -> Non
         client, _ = listener.accept()
         with client:
             client.recv(65536)
-            client.sendall(f"HTTP/1.1 200 OK\r\n{framing}\r\n\r\n".encode())
+            client.sendall(f"HTTP/1.1 {head}\r\n\r\n".encode())
             try:
                 while not stop.wait(0.05):
                     client.sendall(b"x")

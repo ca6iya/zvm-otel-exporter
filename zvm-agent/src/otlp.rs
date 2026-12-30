@@ -451,7 +451,8 @@ fn map_write_error(https: bool) -> impl Fn(std::io::Error) -> Error {
 fn accept_response(response: &[u8]) -> Result<()> {
     let truncated = is_truncated(response);
     let cut_off = !truncated && framed_end(response) == Some(false);
-    let response = String::from_utf8_lossy(response);
+    let response = without_chunks(response);
+    let response = String::from_utf8_lossy(&response);
     let status = response.split_whitespace().nth(1).unwrap_or("0");
     let code = if status.len() == 3 && status.bytes().all(|b| b.is_ascii_digit()) {
         status.parse::<u16>().unwrap_or(0)
@@ -610,27 +611,47 @@ fn framed_end(response: &[u8]) -> Option<bool> {
             .map(|(_, value)| value.trim().to_string())
     };
     if let Some(coding) = field("transfer-encoding") {
-        return coding.ends_with("chunked").then(|| chunks_complete(body));
+        return coding.ends_with("chunked").then(|| join_chunks(body).1);
     }
     let length = field("content-length")?.parse::<usize>().ok()?;
     Some(body.len() >= length)
 }
 
-fn chunks_complete(mut body: &[u8]) -> bool {
+/// The response with a chunked body joined, so a split number reads as one.
+fn without_chunks(response: &[u8]) -> Vec<u8> {
+    let Some(split) = response.windows(4).position(|part| part == b"\r\n\r\n") else {
+        return response.to_vec();
+    };
+    let (head, body) = response.split_at(split + 4);
+    let chunked = String::from_utf8_lossy(head).lines().any(|line| {
+        let line = line.to_ascii_lowercase();
+        line.starts_with("transfer-encoding:") && line.trim_end().ends_with("chunked")
+    });
+    if !chunked {
+        return response.to_vec();
+    }
+    [head, &join_chunks(body).0].concat()
+}
+
+/// The data of the chunks that arrived, and whether the last one did.
+fn join_chunks(mut body: &[u8]) -> (Vec<u8>, bool) {
+    let mut data = Vec::new();
     loop {
         let Some(end) = body.windows(2).position(|part| part == b"\r\n") else {
-            return false;
+            return (data, false);
         };
         let line = String::from_utf8_lossy(&body[..end]);
         let digits = line.split(';').next().unwrap_or("").trim();
         let Ok(size) = usize::from_str_radix(digits, 16) else {
-            return false;
+            return (data, false);
         };
         if size == 0 {
-            return true;
+            return (data, true);
         }
-        let Some(rest) = size.checked_add(end + 4).and_then(|used| body.get(used..)) else {
-            return false;
+        let chunk = &body[end + 2..];
+        data.extend_from_slice(&chunk[..size.min(chunk.len())]);
+        let Some(rest) = size.checked_add(2).and_then(|used| chunk.get(used..)) else {
+            return (data, false);
         };
         body = rest;
     }
@@ -1049,6 +1070,25 @@ mod tests {
         for whole in ["Content-Length: 0\r\n\r\n", "\r\n", "\r\n{}"] {
             assert!(accept_response(format!("{ok}{whole}").as_bytes()).is_ok());
         }
+    }
+
+    #[test]
+    fn a_rejected_count_is_read_across_chunks() {
+        let body = "{\"partialSuccess\":{\"rejectedDataPoints\":123}}";
+        for at in 1..body.len() {
+            let (first, second) = body.split_at(at);
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{first}\r\n{:x};x=1\r\n{second}\r\n0\r\n\r\n",
+                first.len(),
+                second.len()
+            );
+            let err = accept_response(reply.as_bytes()).unwrap_err();
+            assert_eq!(err.rejected(), 123, "split at {at}");
+        }
+        // The count is unknown while a digit may still follow.
+        let cut = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2d\r\n{\"partialSuccess\":{\"rejectedDataPoints\":1";
+        let err = accept_response(cut.as_bytes()).unwrap_err();
+        assert_eq!(err.to_string(), "OTLP response ended early");
     }
 
     #[test]

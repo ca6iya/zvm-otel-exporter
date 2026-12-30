@@ -417,14 +417,16 @@ fn hides_a_frame(bytes: &[u8], start: usize, end: usize) -> bool {
 /// A cut-off frame can borrow bytes from the frames after it and still look
 /// complete, because the checksum is one byte. Those frames then run past its
 /// end. A frame that ends inside is payload that only looks like one, and so is
-/// one that runs past an `end` where the next intact frame starts.
+/// one that runs past an `end` where the next intact frame starts. Frames of an
+/// unknown type count as well.
 fn overlaps_later_frames(bytes: &[u8], start: usize, end: usize) -> bool {
-    if known_frame_end(bytes, end).is_some() || unknown_frame_at(bytes, end) {
+    let frame_end = |at| known_frame_end(bytes, at).or_else(|| unknown_frame_end(bytes, at));
+    if frame_end(end).is_some() {
         return false;
     }
     (start + 1..end).any(|mut at| {
         while at < end {
-            match known_frame_end(bytes, at) {
+            match frame_end(at) {
                 Some(next) => at = next,
                 None => return false,
             }
@@ -453,16 +455,17 @@ fn known_frame_end(bytes: &[u8], at: usize) -> Option<usize> {
     known.then_some(end)
 }
 
-/// Whether an intact frame of a record type this agent does not know starts at `at`.
-fn unknown_frame_at(bytes: &[u8], at: usize) -> bool {
-    let length = u16_at(bytes, at).unwrap_or(0) as usize;
-    (MIN_V2..=MAX_FRAME).contains(&length)
-        && bytes.get(at..at + length).is_some_and(|frame| {
-            frame[2] == MAGIC
-                && frame[3] == VERSION2
-                && matches!(decode_v2(frame), V2::Unknown)
-                && checksum_ok(frame)
-        })
+/// The end of the intact frame at `at`, if this agent does not know its type.
+fn unknown_frame_end(bytes: &[u8], at: usize) -> Option<usize> {
+    if bytes.get(at + 2) != Some(&MAGIC) || bytes.get(at + 3) != Some(&VERSION2) {
+        return None;
+    }
+    let end = at + u16_at(bytes, at)? as usize;
+    let frame = bytes.get(at..end)?;
+    let unknown = (MIN_V2..=MAX_FRAME).contains(&frame.len())
+        && matches!(decode_v2(frame), V2::Unknown)
+        && checksum_ok(frame);
+    unknown.then_some(end)
 }
 
 fn note_junk(counter: &mut u64, in_junk: &mut bool) {
@@ -927,6 +930,7 @@ mod tests {
             encode_user("LINUX1", 3).unwrap(),
             encode_dasd(0x0191, 3, 4),
             encode_frame("LINUX1", 1_500_000).unwrap(),
+            encode_record(0x7e, 9, &[]),
         ];
         for cut in &frames {
             for first in &frames {

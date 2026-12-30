@@ -355,7 +355,10 @@ def test_grpc_tls_lowercases_a_bearer_file(tmp_path: Path) -> None:
     assert "Authorization" not in servicer.metadata
 
 
-def test_failed_reload_keeps_the_exporter(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("missing", ["ca", "token"])
+def test_failed_reload_keeps_the_exporter(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, missing: str
+) -> None:
     token = tmp_path / "token"
     token.write_text("alpha-token\n", encoding="utf-8")
     server = _Collector()
@@ -373,25 +376,11 @@ def test_failed_reload_keeps_the_exporter(tmp_path: Path, caplog: pytest.LogCapt
     app.store.update(
         Snapshot(samples=(Sample("zvm.exporter.up", 1.0, {}),), up=True, stale=False, scraped_at=1)
     )
-    config_path.write_text(
-        "\n".join(
-            [
-                "feilong:",
-                "  enabled: false",
-                "vmcp:",
-                "  enabled: true",
-                "exporters:",
-                "  otlp: true",
-                "otlp:",
-                "  endpoint: http://127.0.0.1:9/v1/metrics",
-                "  protocol: http",
-                f"  ca_file: {tmp_path / 'missing-ca.pem'}",
-                "  headers:",
-                f"    Authorization: bearer-file:{tmp_path / 'missing-token'}",
-            ]
-        ),
-        encoding="utf-8",
-    )
+    if missing == "ca":
+        ca_file = f"\n  ca_file: {tmp_path / 'missing-ca.pem'}"
+        config_path.write_text(_otlp_config(port, token) + ca_file, encoding="utf-8")
+    else:
+        config_path.write_text(_otlp_config(port, tmp_path / "missing-token"), encoding="utf-8")
     try:
         with caplog.at_level("ERROR"):
             app.reload_config()

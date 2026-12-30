@@ -134,8 +134,14 @@ def exporter_session(
             kwargs["allow_redirects"] = False
             kwargs["stream"] = True
             deadline = time.monotonic() + kwargs.setdefault("timeout", 10.0)
+
+            def read(answer, *_args, **_kwargs) -> None:  # noqa: ANN001
+                _read_body(answer, deadline)
+
+            # As a hook, because requests reads a redirect's body on its own
+            # before it returns. A request's hooks replace the session's.
+            kwargs["hooks"] = {"response": [read, *selected.hooks.get("response", ())]}
             response = selected.request(method, url, **kwargs)
-            _read_body(response, deadline)
             status = response.status_code
             if recorder is not None:
                 recorder.http(status, response.content)
@@ -240,6 +246,10 @@ class _ExporterStub:
         current = {name.lower(): value for name, value in self._headers().items()}
         kept = [(name, value) for name, value in metadata or () if name.lower() not in current]
         metadata = (*kept, *current.items())
+        for name, value in metadata:
+            # Older gRPC versions refuse these with an error that repeats the value.
+            if not name.endswith("-bin") and not (value.isascii() and value.isprintable()):
+                raise ValueError(f"OTLP header {name} has a character that gRPC does not allow")
         recorder = self._recorder
         if recorder is not None:
             timeout = recorder.request_timeout(timeout)
