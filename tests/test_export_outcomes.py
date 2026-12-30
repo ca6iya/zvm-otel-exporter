@@ -190,6 +190,60 @@ def test_a_slow_response_body_does_not_outlast_the_deadline(head: str) -> None:
     assert [type(exc) for exc in ended] == [requests.Timeout]
 
 
+def test_a_slow_answer_from_a_provider_hook_does_not_outlast_the_deadline(monkeypatch) -> None:
+    listener = socket.create_server(("127.0.0.1", 0))
+    url = f"http://127.0.0.1:{listener.getsockname()[1]}/v1/metrics"
+    stop = threading.Event()
+
+    def serve() -> None:
+        client, _ = listener.accept()
+        with client:
+            client.recv(65536)
+            client.sendall(b"HTTP/1.1 401 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        client, _ = listener.accept()
+        with client:
+            client.recv(65536)
+            client.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+            try:
+                while not stop.wait(0.05):
+                    client.sendall(b"x")
+            except OSError:
+                return
+
+    def log_in_again(answer, **_kwargs):  # noqa: ANN001, ANN202
+        return (
+            requests.post(url, data=b"", stream=True, timeout=1)
+            if answer.status_code == 401
+            else None
+        )
+
+    provider = requests.Session()
+    provider.hooks["response"].append(log_in_again)
+    monkeypatch.setattr(
+        "opentelemetry.exporter.otlp.proto.http._common._load_session_from_envvar",
+        lambda *_: provider,
+    )
+    threading.Thread(target=serve, daemon=True).start()
+    recorder = OutcomeRecorder()
+    session = exporter_session("METRICS", dict, recorder)
+    recorder.begin(0.5)
+    ended: list[BaseException] = []
+
+    def send() -> None:
+        try:
+            session.post(url, data=b"")
+        except requests.RequestException as exc:
+            ended.append(exc)
+
+    worker = threading.Thread(target=send, daemon=True)
+    worker.start()
+    worker.join(3)
+    stop.set()
+    listener.close()
+    session.close()
+    assert [type(exc) for exc in ended] == [requests.Timeout]
+
+
 @pytest.mark.parametrize("protocol", ["http", "grpc"])
 def test_a_busy_collector_gets_the_same_batch_again(protocol: str) -> None:
     stats, left = _export(protocol, ["busy", "ok"], batches=1)

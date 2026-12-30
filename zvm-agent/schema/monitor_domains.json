@@ -323,6 +323,14 @@
       "truncated": 1,
       "unknown": 1,
       "expect": ""
+    },
+    {
+      "name": "frame-before-cut-header",
+      "hex": "0011a70210010000001100000009a702180011a702",
+      "skipped": 0,
+      "truncated": 1,
+      "unknown": 0,
+      "expect": "zvm.monitor.system.cpu.count=17 zvm.monitor.system.cpu.utilization=0.632578"
     }
   ]
 }

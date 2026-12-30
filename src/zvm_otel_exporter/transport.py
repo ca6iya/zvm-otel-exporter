@@ -142,6 +142,7 @@ def exporter_session(
             # before it returns. A request's hooks replace the session's.
             kwargs["hooks"] = {"response": [read, *selected.hooks.get("response", ())]}
             response = selected.request(method, url, **kwargs)
+            _read_body(response, deadline)  # a provider's hook may return another one
             status = response.status_code
             if recorder is not None:
                 recorder.http(status, response.content)

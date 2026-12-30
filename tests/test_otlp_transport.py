@@ -971,7 +971,7 @@ def test_a_token_that_grpc_does_not_allow_is_not_logged(monkeypatch, signal: str
 
     from zvm_otel_exporter.otel import LiveLogExporter, LiveOtlpExporter
 
-    monkeypatch.setenv("TOK", f"secret{bad}value")
+    monkeypatch.setenv("TOK", f"fixture-secret{bad}value")
     config = OtlpConfig(
         enabled=True,
         protocol="grpc",
