@@ -82,3 +82,38 @@ fn slow_reader_of_a_large_body() {
     assert!(r.is_err());
     assert!(t.elapsed() < Duration::from_millis(1300));
 }
+
+#[test]
+fn slow_tls_handshake_bytes_honor_the_deadline() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let Ok((mut s, _)) = l.accept() else {
+            return;
+        };
+        let mut client_hello = [0_u8; 512];
+        let _ = s.read(&mut client_hello);
+        // Trickle a partial TLS 1.2 handshake record one byte at a time so
+        // individual reads complete within the socket timeout.
+        let trickle: &[u8] = &[0x16, 0x03, 0x03, 0x00, 0x40, 0x02, 0x00, 0x00, 0x3c, 0x03];
+        for byte in trickle {
+            thread::sleep(Duration::from_millis(120));
+            if s.write_all(&[*byte]).is_err() {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_secs(2));
+    });
+    let t = Instant::now();
+    let r = post_metrics(
+        &format!("https://127.0.0.1:{port}/v1/metrics"),
+        "{}",
+        Duration::from_millis(400),
+    );
+    assert!(r.is_err());
+    assert!(
+        t.elapsed() < Duration::from_millis(900),
+        "slow TLS handshake exceeded deadline: {:?}",
+        t.elapsed()
+    );
+}

@@ -6,25 +6,37 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
+from dataclasses import replace
 
 from zvm_otel_exporter.batch import ExporterStats
 from zvm_otel_exporter.collector import Collector
-from zvm_otel_exporter.config import Config
+from zvm_otel_exporter.config import Config, ConfigError, load_config, validate_otlp
 from zvm_otel_exporter.events import emit_log_records
 from zvm_otel_exporter.feilong import FeilongClient
-from zvm_otel_exporter.otel import SnapshotStore, start_logs, start_otel
+from zvm_otel_exporter.otel import (
+    SnapshotStore,
+    _shutdown_quiet,
+    read_ca_bundle,
+    start_logs,
+    start_otel,
+)
 from zvm_otel_exporter.prometheus import render_prometheus
 from zvm_otel_exporter.server import ExporterHTTPServer, serve
 
 log = logging.getLogger(__name__)
 
+_RESTART_ONLY = ("endpoint", "protocol", "insecure")
+
 
 class ExporterApp:
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, args: object | None = None) -> None:
         self.config = config
+        self._args = args
         self.stop = threading.Event()
+        self.reload = threading.Event()
         self.store = SnapshotStore()
         self.stats = ExporterStats()
         self.client = FeilongClient(config.feilong, config.secrets())
@@ -69,7 +81,79 @@ class ExporterApp:
 
     def wait(self) -> None:
         while not self.stop.is_set():
-            self.stop.wait(0.5)
+            if self.reload.is_set():
+                self.reload.clear()
+                self.reload_config()
+            self.stop.wait(0.2)
+
+    def reload_config(self) -> None:
+        """Re-read OTLP headers, timeout, and CA without touching the queue.
+
+        The collector address and its transport stay as they were at startup,
+        so queued batches and tokens never move to another host on SIGHUP. A
+        file that changes them is refused as a whole, because its new headers
+        may hold a token for the new collector only.
+        """
+
+        path = self._config_path()
+        if not path:
+            log.info("SIGHUP ignored; pass --config to enable reload")
+            return
+        metric = None
+        logs = None
+        try:
+            loaded = load_config(self._args).otlp
+            active = self._otel is not None or self._logs is not None
+            errors = validate_otlp(loaded) if active else []
+            if errors:
+                raise ConfigError("; ".join(errors))
+            started = self.config.otlp
+            fixed = {name: getattr(started, name) for name in _RESTART_ONLY}
+            changed = [name for name in _RESTART_ONLY if getattr(loaded, name) != fixed[name]]
+            if changed and active:
+                log.error(
+                    "config reload refused; restart to apply the new OTLP %s", ", ".join(changed)
+                )
+                return
+            otlp = replace(loaded, **fixed)
+            # One read, so a CA file replaced right now cannot give the two
+            # exporters different trust roots.
+            ca = read_ca_bundle(otlp) if active else None
+            if self._otel is not None:
+                metric = self._otel.prepare(otlp, ca)
+            if self._logs is not None:
+                logs = self._logs.prepare(otlp, ca)
+        except Exception as exc:
+            _shutdown_quiet(metric)
+            _shutdown_quiet(logs)
+            line = getattr(exc, "line", None) if isinstance(exc, ConfigError) else None
+            where = f"{path} at line {line}" if line is not None else path
+            log.error("config reload failed for %s (%s)", where, type(exc).__name__)
+            return
+        if not active:
+            log.info("config reload has no effect; OTLP export was off at startup")
+            return
+        installed = [
+            runtime.install(prepared, otlp, self.stop)
+            for runtime, prepared in ((self._otel, metric), (self._logs, logs))
+            if runtime is not None
+        ]
+        if not all(installed):
+            log.info("config reload canceled by shutdown")
+            return
+        log.info(
+            "reloaded OTLP config timeout=%s headers=%s ca=%s",
+            otlp.timeout,
+            len(otlp.headers),
+            "set" if otlp.ca_file else "unset",
+        )
+
+    def _config_path(self) -> str | None:
+        path = getattr(self._args, "config", None) if self._args is not None else None
+        if path:
+            return str(path)
+        env_path = os.environ.get("ZVM_EXPORTER_CONFIG", "").strip()
+        return env_path or None
 
     def run_once(self) -> int:
         """Collect once, flush OTLP, and write Prometheus text to stdout."""

@@ -14,6 +14,7 @@ from __future__ import annotations
 import socket
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 # OTLP says these may be retried. Any 5xx is included, as in zvm-agent.
@@ -72,15 +73,23 @@ class OutcomeRecorder:
             self.refusal = f"gRPC {code}"
 
 
-def recording_session(recorder: OutcomeRecorder):
-    """A requests session for the SDK's OTLP/HTTP metric exporter.
+def exporter_session(
+    signal: str,
+    headers: Callable[[], dict[str, str]],
+    recorder: OutcomeRecorder | None = None,
+):
+    """A requests session for an SDK OTLP/HTTP exporter.
 
     Requests go through the session the SDK would use without this one: the
     credential provider's, when an operator configured it, or a plain one. A
     provider that cannot be loaded raises, as it does in the SDK.
 
-    A redirect is an error: a second request would not keep to the deadline,
-    and the SDK counts a 3xx answer as a delivered batch.
+    ``signal`` is ``METRICS`` or ``LOGS``. ``headers`` is called for every
+    request, so a retry also sees a token that changed in the meantime. The
+    provider's own authentication is applied after these headers.
+
+    A redirect is an error: following it could hand the headers to another
+    host, and the SDK counts a 3xx answer as a delivered batch.
     """
 
     import requests
@@ -88,41 +97,63 @@ def recording_session(recorder: OutcomeRecorder):
 
     # The general provider variable is read first, inside the SDK function.
     provided = _load_session_from_envvar(
-        "OTEL_PYTHON_EXPORTER_OTLP_HTTP_METRICS_CREDENTIAL_PROVIDER"
+        f"OTEL_PYTHON_EXPORTER_OTLP_HTTP_{signal}_CREDENTIAL_PROVIDER"
     )
     selected = provided if provided is not None else requests.Session()
 
-    class RecordingSession(requests.Session):
+    def add_headers(request):  # noqa: ANN001
+        request.headers.update(headers())
+        if "Authorization" not in request.headers and selected.trust_env:
+            # The session skips its own .netrc lookup when it has an auth hook.
+            login = requests.utils.get_netrc_auth(request.url)
+            if login:
+                return requests.auth.HTTPBasicAuth(*login)(request)
+        return request
+
+    if provided is None:
+        # As authentication, a configured header also wins over a .netrc entry.
+        selected.auth = add_headers
+
+    class ExporterSession(requests.Session):
         """Holds the SDK's settings. The selected session is never changed,
         because a provider may share it with other exporters."""
 
         def request(self, method, url, **kwargs):  # noqa: ANN001
-            wanted = kwargs.get("timeout")
-            wanted = wanted if isinstance(wanted, (int, float)) else None
-            try:
-                kwargs["timeout"] = recorder.request_timeout(wanted)
-            except TimeoutError as exc:
-                raise requests.Timeout(str(exc)) from None
+            if recorder is not None:
+                wanted = kwargs.get("timeout")
+                wanted = wanted if isinstance(wanted, (int, float)) else None
+                try:
+                    kwargs["timeout"] = recorder.request_timeout(wanted)
+                except TimeoutError as exc:
+                    raise requests.Timeout(str(exc)) from None
             kwargs["headers"] = {**self.headers, **(kwargs.get("headers") or {})}
+            if provided is not None:
+                kwargs["headers"].update(headers())
             kwargs.setdefault("verify", self.verify)
             kwargs.setdefault("cert", self.cert)
             kwargs["allow_redirects"] = False
             kwargs["stream"] = True
-            deadline = time.monotonic() + kwargs["timeout"]
+            deadline = time.monotonic() + kwargs.setdefault("timeout", 10.0)
             response = selected.request(method, url, **kwargs)
             _read_body(response, deadline)
             status = response.status_code
-            recorder.http(status, response.content)
+            if recorder is not None:
+                recorder.http(status, response.content)
             if 300 <= status < 400:
                 response.close()
                 raise requests.TooManyRedirects(f"OTLP redirect refused (HTTP {status})")
+            if status >= 400:
+                # SDKs log the body or the reason, and a collector may echo a
+                # header in either.
+                response._content = b""
+                response.reason = f"HTTP {status}"
             return response
 
         def close(self) -> None:
             selected.close()
             super().close()
 
-    session = RecordingSession()
+    session = ExporterSession()
     session.headers.clear()  # the selected session has its own defaults
     return session
 
@@ -169,8 +200,15 @@ def _read_body(response: Any, deadline: float) -> None:
         raise requests.Timeout("OTLP export timed out")
 
 
-def record_grpc(exporter: Any, recorder: OutcomeRecorder) -> None:
+def wrap_grpc(
+    exporter: Any,
+    headers: Callable[[], dict[str, str]],
+    recorder: OutcomeRecorder | None = None,
+) -> None:
     """Watch the calls an SDK OTLP/gRPC exporter makes.
+
+    ``headers`` is called for every call, so a retry inside the SDK also sees
+    a token that changed in the meantime.
 
     The SDK builds a new stub when it reconnects, so the factory is wrapped
     as well as the stub that is already there.
@@ -179,28 +217,70 @@ def record_grpc(exporter: Any, recorder: OutcomeRecorder) -> None:
     factory = exporter._stub
 
     def recording(channel):  # noqa: ANN001
-        return _RecordingStub(factory(channel), recorder)
+        return _ExporterStub(factory(channel), headers, recorder)
 
     exporter._stub = recording
-    exporter._client = _RecordingStub(exporter._client, recorder)
+    exporter._client = _ExporterStub(exporter._client, headers, recorder)
 
 
-class _RecordingStub:
-    def __init__(self, stub: Any, recorder: OutcomeRecorder) -> None:
+class _ExporterStub:
+    def __init__(
+        self,
+        stub: Any,
+        headers: Callable[[], dict[str, str]],
+        recorder: OutcomeRecorder | None,
+    ) -> None:
         self._stub = stub
+        self._headers = headers
         self._recorder = recorder
 
     def Export(self, request, metadata=None, timeout=None):  # noqa: ANN001, N802
         import grpc
 
-        limit = self._recorder.request_timeout(timeout)
+        current = {name.lower(): value for name, value in self._headers().items()}
+        kept = [(name, value) for name, value in metadata or () if name.lower() not in current]
+        metadata = (*kept, *current.items())
+        recorder = self._recorder
+        if recorder is not None:
+            timeout = recorder.request_timeout(timeout)
         try:
-            response = self._stub.Export(request=request, metadata=metadata, timeout=limit)
+            response = self._stub.Export(request=request, metadata=metadata, timeout=timeout)
         except grpc.RpcError as exc:
-            self._recorder.grpc(exc.code().name)
-            raise
-        self._recorder.rejected = _partial_count(response)
+            if recorder is not None:
+                recorder.grpc(exc.code().name)
+            raise _status_only(exc) from None
+        if recorder is not None:
+            recorder.rejected = _partial_count(response)
         return response
+
+
+def _status_only(error: Any) -> Exception:
+    """The gRPC error without the collector's text, which SDKs log.
+
+    A collector may echo a header in it. The SDK still needs the code and the
+    retry delay.
+    """
+
+    import grpc
+
+    delay = tuple(
+        (name, value)
+        for name, value in error.trailing_metadata() or ()
+        if name == "google.rpc.retryinfo-bin"
+    )
+
+    class StatusOnly(grpc.RpcError):
+        def code(self):  # noqa: ANN202
+            return error_code
+
+        def details(self) -> str:
+            return ""
+
+        def trailing_metadata(self):  # noqa: ANN202
+            return delay
+
+    error_code = error.code()
+    return StatusOnly(f"gRPC {error_code.name}")
 
 
 def _rejected_points(body: bytes) -> int:

@@ -73,7 +73,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--otlp-header",
         action="append",
         dest="otlp_header",
-        help="OTLP header as Key=Value. Repeat for more than one. Values are not logged.",
+        help=(
+            "OTLP header as Name=value. Use Name=bearer-env:VARIABLE or "
+            "Name=env:VARIABLE to read the value from the environment. "
+            "Values are not logged."
+        ),
+    )
+    parser.add_argument(
+        "--otlp-ca-file",
+        help="CA bundle used to verify the OTLP collector",
     )
     parser.add_argument(
         "--otlp-insecure",
@@ -152,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
         otlp_state,
         len(config.otlp.headers),
     )
-    app = ExporterApp(config)
+    app = ExporterApp(config, args)
     if args.once:
         try:
             return app.run_once()
@@ -165,11 +173,19 @@ def main(argv: list[str] | None = None) -> int:
         log.info("received signal %s, shutting down", signum)
         app.stop.set()
 
+    def _reload(signum: int, _frame: object) -> None:
+        log.info("received signal %s, reloading OTLP config", signum)
+        app.reload.set()
+
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGHUP, _reload)
     try:
         app.start()
         app.wait()
+    except ConfigError as exc:
+        log.error("configuration error: %s", exc)
+        return 2
     finally:
         app.shutdown()
     return 0

@@ -30,7 +30,7 @@ from zvm_otel_exporter.batch import ExporterStats, QueuedMetricExporter, RetryQu
 from zvm_otel_exporter.config import Config, OtlpConfig
 from zvm_otel_exporter.models import Sample, Snapshot
 from zvm_otel_exporter.otel import OtelRuntime, SnapshotStore, start_otel
-from zvm_otel_exporter.transport import OutcomeRecorder, recording_session
+from zvm_otel_exporter.transport import OutcomeRecorder, exporter_session
 
 HTTP_STATUS = {"ok": 200, "partial": 200, "refuse": 400, "busy": 503, "redirect": 307}
 CHECK = Path(__file__).parents[1] / ".github/scripts/check-local-identifiers.py"
@@ -89,6 +89,7 @@ def _export(
     protocol: str,
     answers: list[str],
     batches: int,
+    reload: bool = False,
     seen: list[dict[str, str]] | None = None,
     headers: dict[str, str] | None = None,
 ) -> tuple[ExporterStats, list[str]]:
@@ -111,6 +112,8 @@ def _export(
     )
     runtime = start_otel(config, store, export_interval_ms=3_600_000, stats=stats)
     try:
+        if reload:
+            runtime.apply(config)
         for _ in range(batches):
             assert runtime.force_flush(8000)
         # Read before shutdown, which collects and sends once more.
@@ -161,7 +164,7 @@ def test_a_slow_response_body_does_not_outlast_the_deadline(framing: str) -> Non
 
     threading.Thread(target=trickle, daemon=True).start()
     recorder = OutcomeRecorder()
-    session = recording_session(recorder)
+    session = exporter_session("METRICS", dict, recorder)
     recorder.begin(0.5)
     ended: list[BaseException] = []
 
@@ -192,6 +195,13 @@ def test_partly_rejected_samples_are_counted_as_dropped(protocol: str) -> None:
     stats, left = _export(protocol, ["partial"], batches=1)
     assert left == []
     assert (stats.samples_dropped, stats.samples_exported) == (2, 1)
+
+
+@pytest.mark.parametrize("protocol", ["http", "grpc"])
+def test_a_reload_keeps_reporting_refused_and_rejected_samples(protocol: str) -> None:
+    stats, left = _export(protocol, ["refuse", "partial"], batches=2, reload=True)
+    assert left == []
+    assert (stats.samples_dropped, stats.samples_exported) == (5, 1)
 
 
 class _Slow(MetricExporter):
@@ -335,7 +345,7 @@ def test_a_flush_uses_its_timeout_once() -> None:
     exporter = _queued(inner)
     exporter._queue.push("batch", 1)
     began = time.monotonic()
-    assert not OtelRuntime(Provider(), exporter).force_flush(400)
+    assert not OtelRuntime(Provider(), exporter, None).force_flush(400)
     assert time.monotonic() - began < 0.7
     exporter.shutdown(timeout_millis=0)
 

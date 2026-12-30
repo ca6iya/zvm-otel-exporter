@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -37,7 +39,14 @@ _FALSE = {"0", "false", "no", "off"}
 
 
 class ConfigError(Exception):
-    """The configuration is missing or contradictory."""
+    """The configuration is missing or contradictory.
+
+    ``line`` is set when the file could not be parsed. It is safe to log.
+    """
+
+    def __init__(self, message: str, line: int | None = None) -> None:
+        super().__init__(message)
+        self.line = line
 
 
 @dataclass
@@ -110,6 +119,7 @@ class OtlpConfig:
     queue_size: int = 8
     backoff_initial: float = 1.0
     backoff_max: float = 60.0
+    ca_file: str = ""
 
 
 @dataclass
@@ -252,12 +262,7 @@ def validate(config: Config) -> None:
     if not config.prometheus_enabled and not config.otlp.enabled:
         errors.append("enable the Prometheus endpoint, the OTLP exporter, or both")
     if config.otlp.enabled:
-        if not config.otlp.endpoint.strip():
-            errors.append("OTLP endpoint is required when the OTLP exporter is enabled")
-        if config.otlp.protocol not in {"grpc", "http"}:
-            errors.append("OTLP protocol must be grpc or http")
-        if config.otlp.timeout <= 0:
-            errors.append("OTLP timeout must be positive")
+        errors.extend(validate_otlp(config.otlp))
     if not 1 <= config.otlp.queue_size <= 1024:
         errors.append("OTLP queue size must be from 1 to 1024")
     if not 0 < config.otlp.backoff_initial < float("inf"):
@@ -291,9 +296,17 @@ def _apply_file(config: Config, path: Path) -> Config:
     if not path.is_file():
         raise ConfigError(f"config file not found: {path}")
     try:
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise ConfigError(f"could not read {path}") from None
+    try:
+        loaded = yaml.safe_load(text)
     except yaml.YAMLError as exc:
-        raise ConfigError(f"could not parse {path}: {exc}") from exc
+        mark = getattr(exc, "problem_mark", None)
+        if mark is not None:
+            line = mark.line + 1
+            raise ConfigError(f"could not parse {path} at line {line}", line=line) from None
+        raise ConfigError(f"could not parse {path}") from None
     if loaded is None:
         return config
     if not isinstance(loaded, dict):
@@ -378,6 +391,7 @@ def _apply_file(config: Config, path: Path) -> Config:
                 "queue_size",
                 "backoff_initial",
                 "backoff_max",
+                "ca_file",
             },
             "otlp",
         )
@@ -390,6 +404,7 @@ def _apply_file(config: Config, path: Path) -> Config:
             "queue_size",
             "backoff_initial",
             "backoff_max",
+            "ca_file",
         ):
             if key in raw and raw[key] is not None:
                 otlp[key] = raw[key]
@@ -430,6 +445,7 @@ def _apply_file(config: Config, path: Path) -> Config:
             queue_size=int(otlp["queue_size"]),
             backoff_initial=float(otlp["backoff_initial"]),
             backoff_max=float(otlp["backoff_max"]),
+            ca_file=str(otlp.get("ca_file") or ""),
         ),
         collectors=CollectorToggles(**{key: bool(collectors[key]) for key in _COLLECTORS}),
         vmcp=vmcp,
@@ -611,6 +627,8 @@ def _apply_env(config: Config, env: Mapping[str, str]) -> Config:
         )
     if "ZVM_EXPORTER_OTLP_TIMEOUT" in env:
         otlp_updates["timeout"] = float(env["ZVM_EXPORTER_OTLP_TIMEOUT"])
+    if "ZVM_EXPORTER_OTLP_CA_FILE" in env:
+        otlp_updates["ca_file"] = env["ZVM_EXPORTER_OTLP_CA_FILE"]
     if "ZVM_EXPORTER_OTLP_QUEUE_SIZE" in env:
         otlp_updates["queue_size"] = int(env["ZVM_EXPORTER_OTLP_QUEUE_SIZE"])
     if "ZVM_EXPORTER_OTLP_BACKOFF_INITIAL" in env:
@@ -747,6 +765,8 @@ def _apply_args(config: Config, args: Any) -> Config:
         otlp_updates["insecure"] = bool(args.otlp_insecure)
     if _present(args, "otlp_timeout"):
         otlp_updates["timeout"] = float(args.otlp_timeout)
+    if _present(args, "otlp_ca_file"):
+        otlp_updates["ca_file"] = args.otlp_ca_file
     otlp = replace(config.otlp, **otlp_updates) if otlp_updates else config.otlp
 
     prometheus = config.prometheus_enabled
@@ -789,6 +809,133 @@ def _apply_args(config: Config, args: Any) -> Config:
         events=events,
         log_level=log_level,
     )
+
+
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+
+
+def _ca_errors(path: str) -> list[str]:
+    """Reject a CA path that is missing or not a PEM bundle, without its bytes."""
+
+    bundle = Path(path)
+    # Path.is_file raises for a name that is too long; this returns False.
+    if not os.path.isfile(path):
+        return [f"OTLP CA file not found: {path}"]
+    try:
+        if bundle.stat().st_size > 1024 * 1024:
+            return [f"OTLP CA bundle is larger than 1 MiB: {path}"]
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile=path)
+    except PermissionError:
+        return [f"OTLP CA bundle could not be read: {path}"]
+    except (OSError, ssl.SSLError):
+        return [f"OTLP CA bundle is not a PEM certificate: {path}"]
+    return []
+
+
+def resolve_headers(
+    headers: Mapping[str, str], environ: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """Resolve ``env:NAME`` and ``bearer-env:NAME`` header values.
+
+    The token stays in the environment. The config keeps the reference, and
+    each export reads the current value. A missing variable is an error and
+    the name of the variable is the only text included.
+    """
+
+    env = os.environ if environ is None else environ
+    resolved: dict[str, str] = {}
+    for name, value in headers.items():
+        if value.startswith("bearer-env:"):
+            token = _env_token(name, value.split(":", 1)[1], env)
+            resolved[name] = f"Bearer {token}"
+        elif value.startswith("env:"):
+            resolved[name] = _env_token(name, value.split(":", 1)[1], env)
+        else:
+            resolved[name] = value
+        if _header_value_bad(resolved[name]):
+            raise ConfigError(f"OTLP header {name} resolved to an invalid value")
+    return resolved
+
+
+def _env_token(header: str, var: str, env: Mapping[str, str]) -> str:
+    if not _ENV_NAME.fullmatch(var):
+        raise ConfigError(f"OTLP header {header} environment variable name is invalid")
+    token = env.get(var, "").strip()
+    if not token:
+        raise ConfigError(f"OTLP header {header} requires {var} in the environment")
+    return token
+
+
+def validate_otlp(otlp: OtlpConfig) -> list[str]:
+    errors: list[str] = []
+    endpoint = otlp.endpoint.strip()
+    if not endpoint:
+        errors.append("OTLP endpoint is required when the OTLP exporter is enabled")
+    elif any(char.isspace() or ord(char) < 0x20 for char in endpoint):
+        errors.append("OTLP endpoint must not contain whitespace")
+    else:
+        errors.extend(_endpoint_errors(endpoint))
+    if otlp.protocol not in {"grpc", "http"}:
+        errors.append("OTLP protocol must be grpc or http")
+    # The comparison is also false for .nan.
+    if not 0 < otlp.timeout <= 3600:
+        errors.append("OTLP timeout must be greater than 0 and at most 3600 seconds")
+    if otlp.ca_file:
+        errors.extend(_ca_errors(otlp.ca_file))
+    errors.extend(_header_errors(otlp.headers))
+    return errors
+
+
+def _endpoint_errors(endpoint: str) -> list[str]:
+    credentials = "do not put credentials in the OTLP endpoint; set a header instead"
+    has_scheme = "://" in endpoint
+    if not has_scheme and ("@" in endpoint or endpoint.startswith("/")):
+        return [credentials]
+    try:
+        parts = urlsplit(endpoint if has_scheme else f"http://{endpoint}")
+        if has_scheme:
+            _ = parts.port
+    except ValueError:
+        # The ValueError text can repeat the endpoint, so it is left out.
+        return ["OTLP endpoint has an invalid host or port"]
+    errors: list[str] = []
+    if parts.scheme not in {"http", "https"} or not parts.netloc or not parts.hostname:
+        errors.append("OTLP endpoint must be an http or https URL or host:port")
+    if parts.username or parts.password or "@" in parts.netloc:
+        errors.append(credentials)
+    return errors
+
+
+def _header_errors(headers: Mapping[str, str]) -> list[str]:
+    errors: list[str] = []
+    seen: set[str] = set()
+    for name, value in headers.items():
+        folded = name.lower()
+        if not name or folded in seen or _header_name_bad(name):
+            errors.append("OTLP header name is invalid")
+            continue
+        seen.add(folded)
+        if value.startswith("bearer-env:") or value.startswith("env:"):
+            var = value.split(":", 1)[1]
+            if not _ENV_NAME.fullmatch(var):
+                errors.append(f"OTLP header {name} environment variable name is invalid")
+        elif not value or _header_value_bad(value):
+            errors.append(f"OTLP header {name} value is invalid")
+    return errors
+
+
+def _header_name_bad(name: str) -> bool:
+    if len(name) > 64:
+        return True
+    return any(not (char.isalnum() or char in "-_.") or char.isascii() is False for char in name)
+
+
+def _header_value_bad(value: str) -> bool:
+    # requests refuses a leading space with an error that repeats the value.
+    if not value.strip() or value[0].isspace():
+        return True
+    return len(value) > 4096 or any(char in value for char in "\r\n\0")
 
 
 def parse_headers(raw: str) -> dict[str, str]:
