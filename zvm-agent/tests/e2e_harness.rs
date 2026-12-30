@@ -531,7 +531,7 @@ fn series_cap_drops_and_metrics_reload_toggle_update_health_endpoint() {
                 b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
             );
             after = read_http(&mut stream);
-            if after.contains("200 OK") {
+            if after.contains("200 OK") && dropped_samples(&after) > Some(0) {
                 break;
             }
         }
@@ -549,7 +549,7 @@ fn series_cap_drops_and_metrics_reload_toggle_update_health_endpoint() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(after.contains("200 OK"), "after was {after}");
     assert!(
-        !after.contains("zvm_exporter_samples_dropped_total 0\n"),
+        dropped_samples(&after) > Some(0),
         "expected dropped samples > 0 under max_series=1, got:\n{after}"
     );
 }
@@ -650,6 +650,18 @@ fn read_http(socket: &mut std::net::TcpStream) -> String {
         }
     }
     String::from_utf8_lossy(&got).into_owned()
+}
+
+/// The dropped-sample counter of a complete OpenMetrics reply.
+fn dropped_samples(reply: &str) -> Option<u64> {
+    if !reply.ends_with("# EOF\n") {
+        return None;
+    }
+    reply
+        .lines()
+        .find_map(|line| line.strip_prefix("zvm_exporter_samples_dropped_total "))?
+        .parse()
+        .ok()
 }
 
 fn content_length_of(headers: &[u8]) -> usize {

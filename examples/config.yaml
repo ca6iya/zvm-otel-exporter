@@ -59,8 +59,8 @@ otlp:
   headers: {}
 
 # Drop guest, device, and volume series beyond this many samples. The default is
-# 4096. Versions before this option refuse a file that sets it.
-# max_series: 4096
+# 20000. Versions before this option refuse a file that sets it.
+# max_series: 20000
 
 collectors:
   host: true

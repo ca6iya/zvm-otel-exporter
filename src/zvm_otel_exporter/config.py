@@ -175,7 +175,8 @@ class Config:
     identity: IdentityConfig = field(default_factory=IdentityConfig)
     events: EventsConfig = field(default_factory=EventsConfig)
     log_level: str = "INFO"
-    max_series: int = 4096
+    # Room for 500 guests (the max_guests default) with two network interfaces.
+    max_series: int = 20_000
 
     def secrets(self) -> list[str]:
         values = [

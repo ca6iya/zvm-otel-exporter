@@ -8,6 +8,7 @@ fixtures, not credentials.
 
 from __future__ import annotations
 
+import http.client
 import json
 import ssl
 import subprocess
@@ -25,11 +26,13 @@ from opentelemetry.proto.collector.metrics.v1 import (
 from tests.monitor_codec import decode_frames, project
 from zvm_otel_exporter.app import ExporterApp
 from zvm_otel_exporter.cli import main
-from zvm_otel_exporter.config import OtlpConfig, resolve_headers
+from zvm_otel_exporter.config import Config, OtlpConfig, resolve_headers
+from zvm_otel_exporter.mock import load_fixture
 from zvm_otel_exporter.models import Sample, Snapshot, cap_series
 from zvm_otel_exporter.monitor_frames import synthetic_capture
 from zvm_otel_exporter.otel import SnapshotStore, start_otel
 from zvm_otel_exporter.server import _select_openmetrics, serve
+from zvm_otel_exporter.translate import guest_stat_samples, interface_samples
 
 
 def test_dump_schema_and_validate_config(
@@ -161,6 +164,67 @@ def test_the_cap_keeps_the_exporter_health_and_other_fixed_series() -> None:
     capped, omitted = cap_series(snapshot, 1)
     assert omitted == 2
     assert capped.samples == (*fixed, guests[0])
+
+
+def _guests(count: int) -> list[Sample]:
+    stats = {f"G{n:03}": load_fixture()["stats"]["LINUX01"] for n in range(count)}
+    fields = ("nic_rx", "nic_fr_rx", "nic_fr_rx_err", "nic_fr_rx_dsc")
+    counters = {name: 1 for field in fields for name in (field, field.replace("_rx", "_tx"))}
+    nics = {name: [{"nic_vdev": vdev, **counters} for vdev in ("0600", "0700")] for name in stats}
+    return guest_stat_samples("LPAR", stats) + interface_samples("LPAR", nics)
+
+
+def test_the_default_cap_fits_the_default_guest_limit() -> None:
+    config = Config()
+    samples = _guests(config.feilong.max_guests)
+    snapshot = Snapshot(samples=tuple(samples), up=True, stale=False, scraped_at=1)
+    capped, omitted = cap_series(snapshot, config.max_series)
+    assert omitted == 0
+    assert capped is snapshot
+
+
+def test_the_cap_drops_guests_and_not_metrics() -> None:
+    samples = _guests(6)
+    each = len(samples) // 6
+    volume = Sample("zvm.disk_pool.volume.free", 1.0, {"zvm.volume.name": "VOL1"})
+    snapshot = Snapshot(samples=(*samples, volume), up=True, stale=False, scraped_at=1)
+    capped, omitted = cap_series(snapshot, 1 + 2 * each)
+    assert omitted == 4 * each
+    assert volume in capped.samples
+    kept = [sample for sample in samples if sample.attributes["zvm.guest.id"] in {"G000", "G001"}]
+    assert sorted(map(repr, capped.samples)) == sorted(map(repr, [*kept, volume]))
+
+
+def test_the_cap_logs_how_many_samples_it_omits(caplog: pytest.LogCaptureFixture) -> None:
+    config = Config(max_series=2)
+    config.feilong.enabled = False
+    app = ExporterApp(config)
+    samples = [Sample("zvm.guest.up", 1.0, {"zvm.guest.id": f"G{n}"}) for n in range(5)]
+    snapshot = Snapshot(samples=tuple(samples), up=True, stale=False, scraped_at=1)
+    app.collector.collect = lambda: snapshot  # type: ignore[method-assign]
+    try:
+        with caplog.at_level("WARNING"):
+            app._publish()
+    finally:
+        app.shutdown()
+    assert "max_series 2 reached; 3 samples omitted" in caplog.text
+
+
+def test_separate_accept_fields_are_read_together() -> None:
+    httpd = serve("127.0.0.1", 0, SnapshotStore())
+    try:
+        connection = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=5)
+        connection.putrequest("GET", "/metrics")
+        connection.putheader("Accept", "text/plain;q=0")
+        connection.putheader("Accept", "application/openmetrics-text;q=1")
+        connection.endheaders()
+        response = connection.getresponse()
+        response.read()
+        connection.close()
+        assert response.headers["Content-Type"].startswith("application/openmetrics-text")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 @pytest.mark.parametrize("value", ["many", "true", "100.9", ".inf"])

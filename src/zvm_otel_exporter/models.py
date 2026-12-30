@@ -51,8 +51,10 @@ def cap_series(snapshot: Snapshot, max_series: int) -> tuple[Snapshot, int]:
     """Keep at most ``max_series`` guest, device, and volume samples.
 
     Those are the series that grow with user and DASD ids. The others, such as
-    the exporter's own health, are always kept and do not count. The return
-    value is the capped snapshot and how many samples were omitted.
+    the exporter's own health, are always kept and do not count. Samples that
+    belong to no guest are kept first, then one guest after the other, so the
+    cap leaves out guests and not a metric of every guest. The return value is
+    the capped snapshot and how many samples were omitted.
     """
 
     steady: list[Sample] = []
@@ -65,7 +67,13 @@ def cap_series(snapshot: Snapshot, max_series: int) -> tuple[Snapshot, int]:
     if max_series < 1 or len(variable) <= max_series:
         return snapshot, 0
     # Collection order can change between scrapes; the kept series must not.
-    variable.sort(key=lambda sample: (sample.name, sorted(sample.attributes.items())))
+    variable.sort(
+        key=lambda sample: (
+            sample.attributes.get("zvm.guest.id", ""),
+            sample.name,
+            sorted(sample.attributes.items()),
+        )
+    )
     kept = steady + variable[:max_series]
     capped = Snapshot(
         samples=tuple(kept),

@@ -58,7 +58,7 @@ def _handler_class(
         def do_GET(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
             if path == "/metrics":
-                accept = self.headers.get("Accept", "")
+                accept = ", ".join(self.headers.get_all("Accept", []))
                 openmetrics = _select_openmetrics(accept, metrics_format)
                 if openmetrics:
                     body = render_openmetrics(store.get(), stats)

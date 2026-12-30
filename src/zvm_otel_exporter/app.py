@@ -218,6 +218,9 @@ class ExporterApp:
         snapshot, omitted = cap_series(snapshot, self.config.max_series)
         if omitted:
             self.stats.add_dropped(omitted)
+            log.warning(
+                "max_series %s reached; %s samples omitted", self.config.max_series, omitted
+            )
         self.store.update(snapshot)
         if self._logs is not None and self.collector.events.records:
             emit_log_records(self._logs.logger, self.collector.events.records)
