@@ -32,6 +32,20 @@ pub const HYPFS_GUEST_MEMORY_LIMIT: &str = "zvm.linux.hypfs.guest.memory.limit";
 pub const LINUX_SYSTEM_INFO: &str = "zvm.linux.system.info";
 pub const AGENT_UP: &str = "zvm.agent.up";
 pub const MONITOR_GUEST_CPU_TIME: &str = "zvm.monitor.guest.cpu.time";
+pub const MONITOR_SYSTEM_CPU_COUNT: &str = "zvm.monitor.system.cpu.count";
+pub const MONITOR_SYSTEM_CPU_UTILIZATION: &str = "zvm.monitor.system.cpu.utilization";
+pub const MONITOR_PROCESSOR_UTILIZATION: &str = "zvm.monitor.processor.utilization";
+pub const MONITOR_PAGING_ALLOCATED: &str = "zvm.monitor.paging.allocated";
+pub const MONITOR_PAGING_USED: &str = "zvm.monitor.paging.used";
+pub const MONITOR_PAGING_RATE: &str = "zvm.monitor.paging.rate";
+pub const MONITOR_PAGING_UTILIZATION: &str = "zvm.monitor.paging.utilization";
+pub const MONITOR_SCHEDULER_QUEUE: &str = "zvm.monitor.scheduler.queue.depth";
+pub const MONITOR_USER_QUEUE: &str = "zvm.monitor.user.queue.depth";
+pub const MONITOR_DASD_IO: &str = "zvm.monitor.dasd.io";
+pub const MONITOR_DASD_THROUGHPUT: &str = "zvm.monitor.dasd.throughput";
+pub const MONITOR_DISPATCH_LATENCY: &str = "zvm.monitor.dispatch.latency";
+pub const MONITOR_DECODE: &str = "zvm.monitor.decode";
+pub const AGENT_SCRAPE_DURATION: &str = "zvm.agent.scrape.duration";
 
 pub fn contract() -> &'static [Series] {
     &[
@@ -102,6 +116,90 @@ pub fn contract() -> &'static [Series] {
             note: "Cumulative virtual CPU from the monitor fixture or a synthetic frame. Not /dev/monreader.",
         },
         Series {
+            name: MONITOR_SYSTEM_CPU_COUNT,
+            origin: Origin::MonitorFixture,
+            unit: "{cpu}",
+            note: "Logical CPU count from a synthetic system-domain frame.",
+        },
+        Series {
+            name: MONITOR_SYSTEM_CPU_UTILIZATION,
+            origin: Origin::MonitorFixture,
+            unit: "1",
+            note: "System CPU utilization ratio from a synthetic system-domain frame.",
+        },
+        Series {
+            name: MONITOR_PROCESSOR_UTILIZATION,
+            origin: Origin::MonitorFixture,
+            unit: "1",
+            note: "Per-processor utilization ratio from a synthetic processor frame. Label zvm.processor.id.",
+        },
+        Series {
+            name: MONITOR_PAGING_ALLOCATED,
+            origin: Origin::MonitorFixture,
+            unit: "{page}",
+            note: "Paging pages allocated, from a synthetic storage frame.",
+        },
+        Series {
+            name: MONITOR_PAGING_USED,
+            origin: Origin::MonitorFixture,
+            unit: "{page}",
+            note: "Paging pages in use, from a synthetic storage frame.",
+        },
+        Series {
+            name: MONITOR_PAGING_RATE,
+            origin: Origin::MonitorFixture,
+            unit: "{page}/s",
+            note: "Paging rate in pages per second, from a synthetic storage frame.",
+        },
+        Series {
+            name: MONITOR_PAGING_UTILIZATION,
+            origin: Origin::MonitorFixture,
+            unit: "1",
+            note: "Paging pages in use divided by pages allocated. 0 when nothing is allocated.",
+        },
+        Series {
+            name: MONITOR_SCHEDULER_QUEUE,
+            origin: Origin::MonitorFixture,
+            unit: "{guest}",
+            note: "Scheduler list depth. Label zvm.scheduler.queue is dispatch, eligible, or dormant.",
+        },
+        Series {
+            name: MONITOR_USER_QUEUE,
+            origin: Origin::MonitorFixture,
+            unit: "{thread}",
+            note: "Per-userid scheduler queue depth from a synthetic user frame.",
+        },
+        Series {
+            name: MONITOR_DASD_IO,
+            origin: Origin::MonitorFixture,
+            unit: "{io}/s",
+            note: "DASD I/O rate from a synthetic DASD frame. Label zvm.device.id is four hex digits.",
+        },
+        Series {
+            name: MONITOR_DASD_THROUGHPUT,
+            origin: Origin::MonitorFixture,
+            unit: "By/s",
+            note: "DASD byte rate from a synthetic DASD frame.",
+        },
+        Series {
+            name: MONITOR_DISPATCH_LATENCY,
+            origin: Origin::MonitorFixture,
+            unit: "s",
+            note: "Explicit-bucket histogram of CP dispatch latency from synthetic processor frames.",
+        },
+        Series {
+            name: MONITOR_DECODE,
+            origin: Origin::MonitorFixture,
+            unit: "{record}",
+            note: "Frames the synthetic decoder skipped, truncated, did not recognize, or left disabled.",
+        },
+        Series {
+            name: AGENT_SCRAPE_DURATION,
+            origin: Origin::GuestFile,
+            unit: "s",
+            note: "Explicit-bucket histogram of time spent building one snapshot.",
+        },
+        Series {
             name: "zvm.guest.cpu.time",
             origin: Origin::FeilongExporter,
             unit: "s",
@@ -149,5 +247,11 @@ mod tests {
         );
         assert!(!emits("zvm.guest.cpu.time"));
         assert!(emits(LINUX_CPU_TIME));
+        assert!(emits(MONITOR_SYSTEM_CPU_COUNT));
+        assert!(emits(MONITOR_DISPATCH_LATENCY));
+        assert!(emits(MONITOR_DECODE));
+        assert!(emits(AGENT_SCRAPE_DURATION));
+        assert!(!emits("zvm.paging.allocated"));
+        assert!(emits(MONITOR_PAGING_ALLOCATED));
     }
 }

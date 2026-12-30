@@ -36,6 +36,11 @@ impl Ring {
 
     /// Push `batch`. Returns the number of samples dropped to make room.
     pub fn push(&mut self, batch: Batch) -> u64 {
+        if self.items.len() > self.cap {
+            let samples = batch.samples;
+            self.dropped = self.dropped.saturating_add(samples);
+            return samples;
+        }
         let mut dropped: u64 = 0;
         while self.items.len() >= self.cap {
             if let Some(old) = self.items.pop_front() {
@@ -53,6 +58,15 @@ impl Ring {
 
     pub fn pop(&mut self) -> Option<Batch> {
         self.items.pop_front()
+    }
+
+    /// Change how many batches future pushes may hold.
+    ///
+    /// Batches already queued stay there. While the queue is above the new
+    /// capacity, further pushes are dropped instead of evicting those batches.
+    pub fn set_capacity(&mut self, cap: usize) {
+        assert!(cap >= 1, "queue capacity must be at least 1");
+        self.cap = cap;
     }
 
     pub fn len(&self) -> usize {
@@ -190,6 +204,22 @@ mod tests {
         assert_eq!(ring.pop().unwrap().samples, 5);
         assert_eq!(ring.pop().unwrap().samples, 7);
         assert!(ring.is_empty());
+    }
+
+    #[test]
+    fn shrinking_capacity_keeps_batches_already_queued() {
+        let mut ring = Ring::new(4);
+        ring.push(batch("a", 1));
+        ring.push(batch("b", 1));
+        ring.push(batch("c", 1));
+        ring.set_capacity(1);
+        assert_eq!(ring.len(), 3);
+        assert_eq!(ring.push(batch("d", 5)), 5);
+        assert_eq!(ring.dropped(), 5);
+        assert_eq!(ring.len(), 3);
+        assert_eq!(ring.front().unwrap().body, "a");
+        assert_eq!(ring.pop().unwrap().body, "a");
+        assert_eq!(ring.len(), 2);
     }
 
     #[test]

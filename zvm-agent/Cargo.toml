@@ -10,4 +10,8 @@ publish = false
 name = "zvm-agent"
 path = "src/main.rs"
 
+[[bench]]
+name = "serialize"
+harness = false
+
 [dependencies]
