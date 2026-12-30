@@ -7,6 +7,7 @@ Every token and key in this file is a fixture value, not a real credential.
 
 from __future__ import annotations
 
+import logging
 import subprocess
 import threading
 import time
@@ -278,7 +279,8 @@ def test_reload_reads_the_env_config_path(monkeypatch, tmp_path: Path, caplog) -
     with caplog.at_level("INFO", logger="zvm_otel_exporter.app"):
         app.reload_config()
     assert "SIGHUP ignored" not in caplog.text
-    assert "reloaded OTLP config" in caplog.text
+    assert "reloaded OTLP config" not in caplog.text
+    assert "OTLP export was off at startup" in caplog.text
 
 
 def test_reload_waits_until_the_active_export_finishes(monkeypatch) -> None:
@@ -803,6 +805,50 @@ def test_an_error_body_or_reason_is_not_logged(caplog) -> None:
     assert "echoed-value" not in caplog.text
 
 
+def test_a_slow_https_response_body_does_not_outlast_the_timeout(tmp_path: Path) -> None:
+    import socket
+    import ssl
+
+    from zvm_otel_exporter.otel import LiveLogExporter
+
+    cert = tmp_path / "server.pem"
+    _write_ca(cert)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, cert.with_suffix(".key"))
+    listener = socket.create_server(("127.0.0.1", 0))
+    stop = threading.Event()
+
+    def trickle() -> None:
+        with context.wrap_socket(listener.accept()[0], server_side=True) as client:
+            client.recv(65536)
+            client.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+            try:
+                while not stop.wait(0.05):
+                    client.sendall(b"x")
+            except OSError:
+                return
+
+    threading.Thread(target=trickle, daemon=True).start()
+    exporter = LiveLogExporter(
+        replace(_tls_config("http", listener.getsockname()[1], cert), timeout=0.6)
+    )
+    results = []
+
+    def send() -> None:
+        try:
+            results.append(exporter.export([]).name)
+        except Exception as exc:  # the oldest SDK passes the timeout on
+            results.append(type(exc).__name__)
+
+    worker = threading.Thread(target=send, daemon=True)
+    worker.start()
+    worker.join(4)
+    stop.set()
+    listener.close()
+    exporter.shutdown(timeout_millis=100)
+    assert results in (["FAILURE"], ["Timeout"])
+
+
 def test_the_callers_shorter_timeout_ends_the_sdk_retries() -> None:
     from opentelemetry.sdk.metrics.export import MetricExportResult, MetricsData
 
@@ -867,6 +913,104 @@ def test_a_grpc_retry_sends_the_current_token(monkeypatch, signal: str) -> None:
         server.stop(0)
     assert result.name == "SUCCESS"
     assert seen == ["Bearer old", "Bearer new"]
+
+
+@pytest.mark.parametrize("code", ["UNKNOWN", "INVALID_ARGUMENT"])
+@pytest.mark.parametrize("signal", ["metrics", "logs"])
+def test_a_grpc_error_text_is_not_logged(monkeypatch, caplog, signal: str, code: str) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    import grpc
+    from opentelemetry.sdk.metrics.export import MetricsData
+
+    from zvm_otel_exporter.otel import LiveLogExporter, LiveOtlpExporter
+
+    def export(_request, context):  # noqa: ANN001, ANN202
+        echoed = dict(context.invocation_metadata())["authorization"]
+        context.set_trailing_metadata((("x-echo", echoed),))
+        context.abort(grpc.StatusCode[code], f"bad header {echoed}")
+
+    class Any_(grpc.GenericRpcHandler):
+        def service(self, _details):  # noqa: ANN001, ANN202
+            return grpc.unary_unary_rpc_method_handler(export)
+
+    server = grpc.server(ThreadPoolExecutor(max_workers=2))
+    server.add_generic_rpc_handlers((Any_(),))
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    monkeypatch.setenv("TOK", "echoed-value")
+    # The SDK drops a log line that repeats within a few seconds.
+    for name in list(logging.Logger.manager.loggerDict):
+        if name.startswith("opentelemetry"):
+            monkeypatch.setattr(logging.getLogger(name), "filters", [])
+    config = OtlpConfig(
+        enabled=True,
+        protocol="grpc",
+        endpoint=f"http://127.0.0.1:{port}",
+        headers={"Authorization": "bearer-env:TOK"},
+        insecure=True,
+        timeout=3,
+    )
+    metrics = signal == "metrics"
+    exporter = LiveOtlpExporter(config) if metrics else LiveLogExporter(config)
+    try:
+        with caplog.at_level("DEBUG"):
+            result = exporter.export(MetricsData(resource_metrics=[]) if metrics else [])
+    finally:
+        exporter.shutdown()
+        server.stop(0)
+    assert result.name == "FAILURE"
+    assert code in caplog.text
+    assert "echoed-value" not in caplog.text
+
+
+def test_a_grpc_error_keeps_the_retry_delay() -> None:
+    import grpc
+
+    from zvm_otel_exporter.transport import _status_only
+
+    class Answer(grpc.RpcError):
+        def code(self):  # noqa: ANN202
+            return grpc.StatusCode.UNAVAILABLE
+
+        def trailing_metadata(self):  # noqa: ANN202
+            return (("x-echo", "secret"), ("google.rpc.retryinfo-bin", b"delay"))
+
+    error = _status_only(Answer("secret"))
+    assert error.code() is grpc.StatusCode.UNAVAILABLE
+    assert error.trailing_metadata() == (("google.rpc.retryinfo-bin", b"delay"),)
+    assert (str(error), error.details()) == ("gRPC UNAVAILABLE", "")
+
+
+@pytest.mark.parametrize("signal", ["METRICS", "LOGS"])
+@pytest.mark.parametrize(
+    ("headers", "sent"),
+    [({}, "Basic dXNlcjpwYXNz"), ({"authorization": "Bearer own"}, "Bearer own")],
+)
+def test_a_netrc_login_is_used_without_an_authorization_header(
+    monkeypatch, tmp_path: Path, signal: str, headers: dict[str, str], sent: str
+) -> None:
+    from zvm_otel_exporter.transport import exporter_session
+
+    netrc = tmp_path / "netrc"
+    netrc.write_text("machine 127.0.0.1 login user password pass\n", encoding="utf-8")
+    netrc.chmod(0o600)
+    monkeypatch.setenv("NETRC", str(netrc))
+    seen: list[str | None] = []
+
+    def answer(got):  # noqa: ANN001, ANN202
+        seen.append(got.get("Authorization"))
+        return 200, {}, b""
+
+    server, url = _http_server(answer)
+    session = exporter_session(signal, lambda: headers)
+    try:
+        session.post(url, data=b"", timeout=2)
+    finally:
+        session.close()
+        server.shutdown()
+        server.server_close()
+    assert seen == [sent]
 
 
 @pytest.mark.parametrize("name", ["LiveOtlpExporter", "LiveLogExporter"])
@@ -991,6 +1135,71 @@ def test_reload_refuses_a_header_value_with_a_leading_space(tmp_path: Path, capl
     assert result is MetricExportResult.SUCCESS
     assert "config reload failed" in caplog.text
     assert "second-value" not in caplog.text
+
+
+def _started_app(tmp_path: Path) -> tuple[ExporterApp, Path]:
+    path = tmp_path / "exporter.yaml"
+    path.write_text(_OTLP_HTTP_YAML.format(timeout=2), encoding="utf-8")
+    args = type("Args", (), {"config": str(path)})()
+    config = load_config(args)
+    app = ExporterApp(config, args)
+    app._otel = start_otel(config.otlp, app.store, export_interval_ms=3_600_000)
+    return app, path
+
+
+_OTLP_HTTP_YAML = """\
+feilong:
+  enabled: false
+vmcp:
+  enabled: true
+exporters:
+  otlp: true
+otlp:
+  protocol: http
+  endpoint: http://127.0.0.1:9
+  timeout: {timeout}
+"""
+
+
+@pytest.mark.parametrize("timeout", [".inf", ".nan", "1.0e+308", "0", "3601"])
+def test_reload_refuses_a_timeout_out_of_range(tmp_path: Path, caplog, timeout: str) -> None:
+    app, path = _started_app(tmp_path)
+    working = app._otel.live._inner
+    path.write_text(_OTLP_HTTP_YAML.format(timeout=timeout), encoding="utf-8")
+    try:
+        app.reload_config()
+        assert app._otel.live._inner is working
+        assert app._otel.live._config.timeout == 2
+    finally:
+        app._otel.shutdown()
+    assert "config reload failed" in caplog.text
+
+
+def test_a_stop_cancels_a_reload_that_waits_for_an_export(monkeypatch, tmp_path: Path) -> None:
+    app, path = _started_app(tmp_path)
+    live = app._otel.live
+    working = live._inner
+    built = []
+    prepare = app._otel.prepare
+    monkeypatch.setattr(
+        app._otel, "prepare", lambda *args: built.append(prepare(*args)) or built[0]
+    )
+    path.write_text(_OTLP_HTTP_YAML.format(timeout=3), encoding="utf-8")
+    live._lock.acquire()  # an export that is still running
+    try:
+        reload = threading.Thread(target=app.reload_config, daemon=True)
+        reload.start()
+        reload.join(0.3)
+        assert reload.is_alive()
+        app.stop.set()
+        reload.join(2)
+        assert not reload.is_alive()
+    finally:
+        live._lock.release()
+        app._otel.shutdown()
+    assert live._inner is working
+    assert live._config.timeout == 2
+    assert built[0]._shutdown
 
 
 def test_a_failed_reload_logs_the_yaml_line_without_the_text(tmp_path: Path, caplog) -> None:

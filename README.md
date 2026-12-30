@@ -220,7 +220,7 @@ Precedence is the YAML file, then environment variables, then CLI flags. A later
 | OTLP protocol | `--otlp-protocol grpc\|http` | `ZVM_EXPORTER_OTLP_PROTOCOL` | `grpc` |
 | OTLP headers | `--otlp-header Key=Value` | `ZVM_EXPORTER_OTLP_HEADERS` | none |
 | OTLP CA bundle | `--otlp-ca-file` | `ZVM_EXPORTER_OTLP_CA_FILE` | system trust |
-| OTLP timeout | `--otlp-timeout` | `ZVM_EXPORTER_OTLP_TIMEOUT` | 10 seconds |
+| OTLP timeout | `--otlp-timeout` | `ZVM_EXPORTER_OTLP_TIMEOUT` | 10 seconds, maximum 3600 |
 | OTLP insecure | `--otlp-insecure` | `ZVM_EXPORTER_OTLP_INSECURE` | `false` |
 | Log level | `--log-level` | `ZVM_EXPORTER_LOG_LEVEL` | `INFO` |
 | Feilong collection | `--feilong` / `--no-feilong` | `ZVM_EXPORTER_FEILONG_ENABLED` | `true` |

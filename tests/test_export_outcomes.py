@@ -30,7 +30,7 @@ from zvm_otel_exporter.batch import ExporterStats, QueuedMetricExporter, RetryQu
 from zvm_otel_exporter.config import Config, OtlpConfig
 from zvm_otel_exporter.models import Sample, Snapshot
 from zvm_otel_exporter.otel import OtelRuntime, SnapshotStore, start_otel
-from zvm_otel_exporter.transport import OutcomeRecorder, recording_session
+from zvm_otel_exporter.transport import OutcomeRecorder, exporter_session
 
 HTTP_STATUS = {"ok": 200, "partial": 200, "refuse": 400, "busy": 503, "redirect": 307}
 CHECK = Path(__file__).parents[1] / ".github/scripts/check-local-identifiers.py"
@@ -164,7 +164,7 @@ def test_a_slow_response_body_does_not_outlast_the_deadline(framing: str) -> Non
 
     threading.Thread(target=trickle, daemon=True).start()
     recorder = OutcomeRecorder()
-    session = recording_session(recorder)
+    session = exporter_session("METRICS", dict, recorder)
     recorder.begin(0.5)
     ended: list[BaseException] = []
 

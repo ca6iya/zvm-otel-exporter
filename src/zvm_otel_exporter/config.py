@@ -878,8 +878,9 @@ def validate_otlp(otlp: OtlpConfig) -> list[str]:
         errors.extend(_endpoint_errors(endpoint))
     if otlp.protocol not in {"grpc", "http"}:
         errors.append("OTLP protocol must be grpc or http")
-    if otlp.timeout <= 0:
-        errors.append("OTLP timeout must be positive")
+    # The comparison is also false for .nan.
+    if not 0 < otlp.timeout <= 3600:
+        errors.append("OTLP timeout must be greater than 0 and at most 3600 seconds")
     if otlp.ca_file:
         errors.extend(_ca_errors(otlp.ca_file))
     errors.extend(_header_errors(otlp.headers))
