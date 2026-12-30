@@ -135,10 +135,17 @@ class ExporterApp:
             where = f"{path} at line {line}" if line is not None else path
             log.error("config reload failed for %s (%s)", where, type(exc).__name__)
             return
-        if self._otel is not None:
-            self._otel.install(metric, otlp)
-        if self._logs is not None:
-            self._logs.install(logs, otlp)
+        if not active:
+            log.info("config reload has no effect; OTLP export was off at startup")
+            return
+        installed = [
+            runtime.install(prepared, otlp, self.stop)
+            for runtime, prepared in ((self._otel, metric), (self._logs, logs))
+            if runtime is not None
+        ]
+        if not all(installed):
+            log.info("config reload canceled by shutdown")
+            return
         log.info(
             "reloaded OTLP config timeout=%s headers=%s ca=%s",
             otlp.timeout,

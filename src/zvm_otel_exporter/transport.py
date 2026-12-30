@@ -11,6 +11,8 @@ the gRPC stub, and limits each request to the time the queue has left.
 
 from __future__ import annotations
 
+import socket
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -101,10 +103,15 @@ def exporter_session(
 
     def add_headers(request):  # noqa: ANN001
         request.headers.update(headers())
+        if "Authorization" not in request.headers and selected.trust_env:
+            # The session skips its own .netrc lookup when it has an auth hook.
+            login = requests.utils.get_netrc_auth(request.url)
+            if login:
+                return requests.auth.HTTPBasicAuth(*login)(request)
         return request
 
     if provided is None:
-        # As authentication, the headers also win over a .netrc entry.
+        # As authentication, a configured header also wins over a .netrc entry.
         selected.auth = add_headers
 
     class ExporterSession(requests.Session):
@@ -125,7 +132,10 @@ def exporter_session(
             kwargs.setdefault("verify", self.verify)
             kwargs.setdefault("cert", self.cert)
             kwargs["allow_redirects"] = False
+            kwargs["stream"] = True
+            deadline = time.monotonic() + kwargs.setdefault("timeout", 10.0)
             response = selected.request(method, url, **kwargs)
+            _read_body(response, deadline)
             status = response.status_code
             if recorder is not None:
                 recorder.http(status, response.content)
@@ -146,6 +156,48 @@ def exporter_session(
     session = ExporterSession()
     session.headers.clear()  # the selected session has its own defaults
     return session
+
+
+def _read_body(response: Any, deadline: float) -> None:
+    """Read the whole body, but not past the deadline.
+
+    The socket timeout limits each read only, so a collector that sends a few
+    bytes at a time could hold the export for as long as it likes. At the
+    deadline the connection is shut down, which also ends a read that waits.
+    """
+
+    import requests
+
+    # Neither requests nor urllib3 gives access to the socket of a response.
+    connection: Any = response.raw
+    for name in ("_fp", "fp", "raw", "_sock"):
+        connection = getattr(connection, name, None)
+    late = threading.Event()
+
+    def cut() -> None:
+        late.set()
+        try:
+            # Not SSLSocket.shutdown, which would change the TLS state mid-read.
+            socket.socket.shutdown(connection, socket.SHUT_RDWR)
+        except OSError:
+            pass  # already closed
+
+    timer = None
+    if isinstance(connection, socket.socket):
+        timer = threading.Timer(max(0.0, deadline - time.monotonic()), cut)
+        timer.daemon = True
+        timer.start()
+    try:
+        _ = response.content  # requests keeps it for later readers
+    except requests.RequestException:
+        if not late.is_set():
+            raise
+    finally:
+        if timer is not None:
+            timer.cancel()
+    if late.is_set():
+        response.close()
+        raise requests.Timeout("OTLP export timed out")
 
 
 def wrap_grpc(
@@ -188,16 +240,47 @@ class _ExporterStub:
         current = {name.lower(): value for name, value in self._headers().items()}
         kept = [(name, value) for name, value in metadata or () if name.lower() not in current]
         metadata = (*kept, *current.items())
-        if self._recorder is None:
-            return self._stub.Export(request=request, metadata=metadata, timeout=timeout)
-        limit = self._recorder.request_timeout(timeout)
+        recorder = self._recorder
+        if recorder is not None:
+            timeout = recorder.request_timeout(timeout)
         try:
-            response = self._stub.Export(request=request, metadata=metadata, timeout=limit)
+            response = self._stub.Export(request=request, metadata=metadata, timeout=timeout)
         except grpc.RpcError as exc:
-            self._recorder.grpc(exc.code().name)
-            raise
-        self._recorder.rejected = _partial_count(response)
+            if recorder is not None:
+                recorder.grpc(exc.code().name)
+            raise _status_only(exc) from None
+        if recorder is not None:
+            recorder.rejected = _partial_count(response)
         return response
+
+
+def _status_only(error: Any) -> Exception:
+    """The gRPC error without the collector's text, which SDKs log.
+
+    A collector may echo a header in it. The SDK still needs the code and the
+    retry delay.
+    """
+
+    import grpc
+
+    delay = tuple(
+        (name, value)
+        for name, value in error.trailing_metadata() or ()
+        if name == "google.rpc.retryinfo-bin"
+    )
+
+    class StatusOnly(grpc.RpcError):
+        def code(self):  # noqa: ANN202
+            return error_code
+
+        def details(self) -> str:
+            return ""
+
+        def trailing_metadata(self):  # noqa: ANN202
+            return delay
+
+    error_code = error.code()
+    return StatusOnly(f"gRPC {error_code.name}")
 
 
 def _rejected_points(body: bytes) -> int:

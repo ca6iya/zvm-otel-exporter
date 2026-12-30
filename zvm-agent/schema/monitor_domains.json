@@ -307,6 +307,14 @@
       "truncated": 0,
       "unknown": 0,
       "expect": "zvm.monitor.system.cpu.count=8 zvm.monitor.system.cpu.utilization=0.25 zvm.monitor.paging.allocated=12321848580485681152 zvm.monitor.paging.used=148619887214854144 zvm.monitor.paging.rate=0 zvm.monitor.paging.utilization=0.012061492741456502"
+    },
+    {
+      "name": "frame-across-payload-end-unknown",
+      "hex": "001da70212010000ab000000000011a7021001000000000000000000a50009a7027e090000db",
+      "skipped": 0,
+      "truncated": 0,
+      "unknown": 1,
+      "expect": "zvm.monitor.paging.allocated=12321848580485681152 zvm.monitor.paging.used=148619887214854144 zvm.monitor.paging.rate=0 zvm.monitor.paging.utilization=0.012061492741456502"
     }
   ]
 }

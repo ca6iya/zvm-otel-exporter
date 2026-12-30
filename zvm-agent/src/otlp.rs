@@ -450,6 +450,7 @@ fn map_write_error(https: bool) -> impl Fn(std::io::Error) -> Error {
 
 fn accept_response(response: &[u8]) -> Result<()> {
     let truncated = is_truncated(response);
+    let cut_off = !truncated && framed_end(response) == Some(false);
     let response = String::from_utf8_lossy(response);
     let status = response.split_whitespace().nth(1).unwrap_or("0");
     let code = if status.len() == 3 && status.bytes().all(|b| b.is_ascii_digit()) {
@@ -467,6 +468,10 @@ fn accept_response(response: &[u8]) -> Result<()> {
     let rejected = rejected_data_points(&response, truncated)?;
     if rejected > 0 {
         return Err(Error::partial(rejected));
+    }
+    if cut_off {
+        // The missing part may hold a rejected count.
+        return Err(Error::new("OTLP response ended early"));
     }
     Ok(())
 }
@@ -588,9 +593,13 @@ fn is_truncated(response: &[u8]) -> bool {
 /// Whether the whole response has arrived, by its own framing. A collector
 /// that answers and then resets the connection has still answered.
 fn response_complete(response: &[u8]) -> bool {
-    let Some(split) = response.windows(4).position(|part| part == b"\r\n\r\n") else {
-        return false;
-    };
+    framed_end(response) == Some(true)
+}
+
+/// Whether the body reaches the end its headers declare, or `None` when they
+/// declare none and the body lasts until the connection closes.
+fn framed_end(response: &[u8]) -> Option<bool> {
+    let split = response.windows(4).position(|part| part == b"\r\n\r\n")?;
     let head = String::from_utf8_lossy(&response[..split]).to_ascii_lowercase();
     let body = &response[split + 4..];
     let field = |name: &str| {
@@ -601,12 +610,10 @@ fn response_complete(response: &[u8]) -> bool {
             .map(|(_, value)| value.trim().to_string())
     };
     if let Some(coding) = field("transfer-encoding") {
-        return coding.ends_with("chunked") && chunks_complete(body);
+        return coding.ends_with("chunked").then(|| chunks_complete(body));
     }
-    match field("content-length").map(|value| value.parse::<usize>()) {
-        Some(Ok(length)) => body.len() >= length,
-        _ => false,
-    }
+    let length = field("content-length")?.parse::<usize>().ok()?;
+    Some(body.len() >= length)
 }
 
 fn chunks_complete(mut body: &[u8]) -> bool {
@@ -1025,6 +1032,23 @@ mod tests {
         )
         .unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_success_that_ends_early_is_retried() {
+        let ok = "HTTP/1.1 200 OK\r\n";
+        for cut in [
+            "Content-Length: 100\r\n\r\n",
+            "Content-Length: 100\r\n\r\n{\"partialSuccess\":",
+            "Transfer-Encoding: chunked\r\n\r\n5\r\nab",
+        ] {
+            let err = accept_response(format!("{ok}{cut}").as_bytes()).unwrap_err();
+            assert_eq!(err.to_string(), "OTLP response ended early");
+            assert!(err.retryable(), "{cut}");
+        }
+        for whole in ["Content-Length: 0\r\n\r\n", "\r\n", "\r\n{}"] {
+            assert!(accept_response(format!("{ok}{whole}").as_bytes()).is_ok());
+        }
     }
 
     #[test]

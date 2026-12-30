@@ -82,11 +82,17 @@ class OtelRuntime:
     def prepare(self, config: OtlpConfig, ca: CaBundle | None = None):
         return build_metric_exporter(config, ca, self.live.recorder)
 
-    def install(self, inner, config: OtlpConfig) -> None:
-        """Swap a prepared exporter after the in-flight export returns."""
+    def install(self, inner, config: OtlpConfig, stop: threading.Event | None = None) -> bool:
+        """Swap a prepared exporter after the in-flight export returns.
 
-        self.live.install(inner, config)
-        self.exporter.set_timeout_millis(max(1, int(config.timeout * 1000)))
+        When ``stop`` is set first, the prepared exporter is closed instead
+        and the result is false.
+        """
+
+        installed = self.live.install(inner, config, stop)
+        if installed:
+            self.exporter.set_timeout_millis(max(1, int(config.timeout * 1000)))
+        return installed
 
     def apply(self, config: OtlpConfig) -> None:
         self.install(self.prepare(config), config)
@@ -114,8 +120,8 @@ class LogRuntime:
     def prepare(self, config: OtlpConfig, ca: CaBundle | None = None):
         return build_log_exporter(config, ca)
 
-    def install(self, inner, config: OtlpConfig) -> None:
-        self.live.install(inner, config)
+    def install(self, inner, config: OtlpConfig, stop: threading.Event | None = None) -> bool:
+        return self.live.install(inner, config, stop)
 
     def apply(self, config: OtlpConfig) -> None:
         self.install(self.prepare(config), config)
@@ -243,12 +249,18 @@ class LiveOtlpExporter(MetricExporter):
         del kwargs
         _shutdown_within(self._lock, lambda: self._inner, timeout_millis)
 
-    def install(self, inner, config: OtlpConfig) -> None:
-        with self._lock:
+    def install(self, inner, config: OtlpConfig, stop: threading.Event | None = None) -> bool:
+        if not _acquire_unless(self._lock, stop):
+            _shutdown_quiet(inner)
+            return False
+        try:
             previous = self._inner
             self._inner = inner
             self._config = replace(config, headers=dict(config.headers))
+        finally:
+            self._lock.release()
         _shutdown_quiet(previous)
+        return True
 
 
 class LiveLogExporter:
@@ -272,12 +284,18 @@ class LiveLogExporter:
             result = self._inner.force_flush(timeout_millis=timeout_millis)
         return result is not False
 
-    def install(self, inner, config: OtlpConfig) -> None:
-        with self._lock:
+    def install(self, inner, config: OtlpConfig, stop: threading.Event | None = None) -> bool:
+        if not _acquire_unless(self._lock, stop):
+            _shutdown_quiet(inner)
+            return False
+        try:
             previous = self._inner
             self._inner = inner
             self._config = replace(config, headers=dict(config.headers))
+        finally:
+            self._lock.release()
         _shutdown_quiet(previous)
+        return True
 
 
 class CaBundle:
@@ -438,6 +456,17 @@ def _call_shutdown(exporter: object, timeout_millis: float) -> None:
         shutdown(timeout_millis=timeout_millis)
     else:
         shutdown()
+
+
+def _acquire_unless(lock: threading.Lock, stop: threading.Event | None) -> bool:
+    """Take the lock, or give up when ``stop`` is set while waiting for it."""
+
+    if stop is None:
+        return lock.acquire()
+    while not lock.acquire(timeout=0.1):
+        if stop.is_set():
+            return False
+    return True
 
 
 def _shutdown_within(
