@@ -7,7 +7,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -20,9 +20,18 @@ pub struct Stats {
     exported: AtomicU64,
     dropped: AtomicU64,
     depth: AtomicU64,
+    serve_metrics: AtomicBool,
 }
 
 impl Stats {
+    pub fn set_serve_metrics(&self, enabled: bool) {
+        self.serve_metrics.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn serve_metrics(&self) -> bool {
+        self.serve_metrics.load(Ordering::Relaxed)
+    }
+
     pub fn set_scrape_ns(&self, nanos: u64) {
         self.scrape_ns.store(nanos, Ordering::Relaxed);
     }
@@ -56,21 +65,24 @@ impl Stats {
     }
 }
 
+const OPENMETRICS: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
+
 pub fn render_metrics(stats: &Stats) -> String {
     format!(
         "\
 # HELP zvm_exporter_scrape_duration_seconds Seconds spent collecting the latest guest sample.\n\
 # TYPE zvm_exporter_scrape_duration_seconds gauge\n\
 zvm_exporter_scrape_duration_seconds {duration:.6}\n\
-# HELP zvm_exporter_samples_exported_total Samples the OTLP collector accepted.\n\
-# TYPE zvm_exporter_samples_exported_total counter\n\
+# HELP zvm_exporter_samples_exported Samples the OTLP collector accepted.\n\
+# TYPE zvm_exporter_samples_exported counter\n\
 zvm_exporter_samples_exported_total {exported}\n\
-# HELP zvm_exporter_samples_dropped_total Samples dropped because the queue was full or shutdown ran out of time.\n\
-# TYPE zvm_exporter_samples_dropped_total counter\n\
+# HELP zvm_exporter_samples_dropped Samples dropped because the queue was full, the series cap was reached, or shutdown ran out of time.\n\
+# TYPE zvm_exporter_samples_dropped counter\n\
 zvm_exporter_samples_dropped_total {dropped}\n\
 # HELP zvm_exporter_buffer_depth Queued OTLP batches waiting for the collector.\n\
 # TYPE zvm_exporter_buffer_depth gauge\n\
-zvm_exporter_buffer_depth {depth}\n",
+zvm_exporter_buffer_depth {depth}\n\
+# EOF\n",
         duration = stats.scrape_seconds(),
         exported = stats.exported(),
         dropped = stats.dropped(),
@@ -99,7 +111,7 @@ impl Drop for HealthServer {
     }
 }
 
-pub fn spawn(addr: &str, stats: Arc<Stats>) -> Result<HealthServer> {
+pub fn spawn(addr: &str, stats: Arc<Stats>, metrics: bool) -> Result<HealthServer> {
     if addr.contains('@') || addr.contains("://") {
         return Err(Error::new("health address must be host:port"));
     }
@@ -111,7 +123,8 @@ pub fn spawn(addr: &str, stats: Arc<Stats>) -> Result<HealthServer> {
     let bound = listener
         .local_addr()
         .map_err(|_| Error::new("cannot read the health listen address"))?;
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    stats.set_serve_metrics(metrics);
+    let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
     let thread = thread::Builder::new()
         .name("health".to_string())
@@ -124,10 +137,10 @@ pub fn spawn(addr: &str, stats: Arc<Stats>) -> Result<HealthServer> {
     })
 }
 
-fn serve_loop(listener: TcpListener, stats: Arc<Stats>, stop: Arc<std::sync::atomic::AtomicBool>) {
+fn serve_loop(listener: TcpListener, stats: Arc<Stats>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
-            Ok((stream, _)) => handle(stream, &stats),
+            Ok((stream, _)) => handle(stream, &stats, stats.serve_metrics()),
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
             }
@@ -136,7 +149,7 @@ fn serve_loop(listener: TcpListener, stats: Arc<Stats>, stop: Arc<std::sync::ato
     }
 }
 
-fn handle(mut stream: TcpStream, stats: &Stats) {
+fn handle(mut stream: TcpStream, stats: &Stats, metrics: bool) {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
     let Some(text) = read_request_line(&mut stream) else {
         return;
@@ -150,12 +163,9 @@ fn handle(mut stream: TcpStream, stats: &Stats) {
         .unwrap_or("/");
     match path {
         "/healthz" => respond(&mut stream, "200 OK", "text/plain; charset=utf-8", "ok\n"),
-        "/metrics" => respond(
-            &mut stream,
-            "200 OK",
-            "text/plain; version=0.0.4; charset=utf-8",
-            &render_metrics(stats),
-        ),
+        "/metrics" if metrics => {
+            respond(&mut stream, "200 OK", OPENMETRICS, &render_metrics(stats))
+        }
         _ => respond(
             &mut stream,
             "404 Not Found",
@@ -226,16 +236,27 @@ mod tests {
         stats.add_exported(3);
         stats.add_dropped(1);
         stats.set_depth(2);
-        let server = spawn("127.0.0.1:0", Arc::clone(&stats)).unwrap();
+        let server = spawn("127.0.0.1:0", Arc::clone(&stats), true).unwrap();
         let health = http_get(server.addr, "/healthz");
         assert!(health.contains("200 OK"));
         assert!(health.ends_with("ok\n"));
         let metrics = http_get(server.addr, "/metrics");
+        assert!(metrics.contains("application/openmetrics-text"));
         assert!(metrics.contains("zvm_exporter_scrape_duration_seconds 0.250000"));
+        assert!(metrics.contains("# HELP zvm_exporter_samples_exported "));
+        assert!(metrics.contains("# TYPE zvm_exporter_samples_exported counter\n"));
         assert!(metrics.contains("zvm_exporter_samples_exported_total 3\n"));
+        assert!(metrics.contains("# HELP zvm_exporter_samples_dropped "));
+        assert!(metrics.contains("# TYPE zvm_exporter_samples_dropped counter\n"));
         assert!(metrics.contains("zvm_exporter_samples_dropped_total 1\n"));
         assert!(metrics.contains("zvm_exporter_buffer_depth 2\n"));
+        assert!(metrics.contains("# EOF\n"));
         let missing = http_get(server.addr, "/other");
         assert!(missing.contains("404"));
+        drop(server);
+        let hidden = spawn("127.0.0.1:0", Arc::clone(&stats), false).unwrap();
+        let closed = http_get(hidden.addr, "/metrics");
+        assert!(closed.contains("404"));
+        assert!(http_get(hidden.addr, "/healthz").contains("200 OK"));
     }
 }

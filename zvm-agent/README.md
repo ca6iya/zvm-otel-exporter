@@ -24,7 +24,7 @@ CPU seconds from different sources keep different names:
 | `zvm.monitor.dasd.throughput` | `--monitor-frames` DASD domain | Bytes per second |
 | `zvm.monitor.dispatch.latency` | processor frames | Explicit-bucket histogram, seconds |
 | `zvm.agent.scrape.duration` | each snapshot | Explicit-bucket histogram, seconds |
-| `zvm.monitor.decode` | `--monitor-frames` | Counts for `skipped`, `truncated`, `unknown`, and `disabled` |
+| `zvm.monitor.decode` | `--monitor-frames` or `--monitor-file` | Counts for `skipped`, `truncated`, `unknown`, `disabled`, and `cardinality` |
 | `zvm.guest.cpu.time` | Feilong, other process | Not emitted here |
 
 `zvm-agent contract` prints that split.
@@ -47,7 +47,7 @@ cargo run --manifest-path zvm-agent/Cargo.toml -- --interval 10 \
   --otlp-endpoint http://127.0.0.1:4318
 ```
 
-`--otlp-endpoint` accepts `http://` and `https://`. Header values cross the network in clear text on `http://`, so use `https://` for a token unless the collector is on this host. With no endpoint, the process prints one OTLP JSON document and exits.
+`--otlp-endpoint` is `http://` or `https://`. Header values cross the network in clear text on `http://`, so use `https://` for a token unless the collector is on this host. `--otlp-protocol grpc` sends one unary OTLP call; the default `http` posts OTLP JSON. With no endpoint, the process prints one OTLP JSON document and exits.
 
 `--sysinfo` defaults to `/proc/sysinfo`. A missing file is skipped. `VM00` is the hypervisor closest to this Linux. `VM00 Name` becomes `zvm.exporter.guest` and `VM00 Control Program` becomes `zvm.hypervisor`. A higher VM level is an outer hypervisor, not this guest. The userid is not copied into `zvm.system.name`. Pass `--system-name` and `--host-name` when those are known. `--guest-name` overrides the userid from sysinfo.
 
@@ -61,15 +61,15 @@ The monitor fixture is one `USERID MICROSECONDS` pair per line. `#` starts a com
 
 `--temporality cumulative` is the default. `delta` exports the increase since the previous sample for counters and for the two latency histograms. Histogram bounds are explicit, in seconds: 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, and 5. With `delta`, a batch that is dropped or refused takes its increase with it; later points do not make it up. Keep `cumulative` when that loss matters.
 
-`--config` is a `key = value` file. `SIGHUP` reads it again and applies `batch_size`, `flush_interval_ms`, `temporality`, `domains`, `timeout_ms`, `ca_file`, and `header.Name` together. A file that does not parse leaves the previous settings in place. Batches already in the queue stay there, including when the new batch size is smaller. The collector stays the one chosen at startup, because queued batches, cumulative counts, and tokens belong to it: a file with a new `endpoint` is refused as a whole, and adding, changing, or removing the endpoint takes a restart. `/healthz` is not restarted. A POST that has started keeps the headers and timeout copied at its start. See `fixtures/reload.conf`.
+`--config` is a `key = value` file. `SIGHUP` reads it again and applies `batch_size`, `flush_interval_ms`, `temporality`, `domains`, `timeout_ms`, `ca_file`, `max_series`, `metrics`, and `header.Name` together. A file that does not parse leaves the previous settings in place. Batches already in the queue stay there, including when the new batch size is smaller. The collector stays the one chosen at startup, because queued batches, cumulative counts, and tokens belong to it: a file with a new `endpoint` or `protocol` is refused as a whole, and adding, changing, or removing the endpoint takes a restart. `/healthz` is not restarted. A POST that has started keeps the headers and timeout copied at its start. See `fixtures/reload.conf`.
 
-`header.Authorization = bearer-env:ZVM_AGENT_OTLP_TOKEN` reads that variable when the request is sent. `env:NAME` sends the variable as the whole value. `headers =` with an empty value clears the list. `ca_file` is a PEM bundle for `https://` endpoints. With no bundle, the process uses the system trust store. The bundle is read at startup and on `SIGHUP`, so replacing the file has no effect before a reload. A header line cannot contain `#`; put such a value in a variable. A file that replaces an `https://` `--otlp-endpoint` with `http://` is refused unless it also lists the headers or clears them. `timeout_ms` is the per-request budget.
+`header.Authorization = bearer-env:ZVM_AGENT_OTLP_TOKEN` reads that variable when the request is sent. `bearer-file:PATH` reads the file on every request, so a rotated token is used without another reload. `env:NAME` sends the variable as the whole value. `headers =` with an empty value clears the list. `ca_file` is a PEM bundle for `https://` endpoints. With no bundle, the process uses the system trust store. The bundle is read at startup and on `SIGHUP`, so replacing the file has no effect before a reload. A header line cannot contain `#`; put such a value in a variable. A file that replaces an `https://` `--otlp-endpoint` with `http://` is refused unless it also lists the headers or clears them. `timeout_ms` is the per-request budget. `protocol` is `http` or `grpc`. gRPC calls a fixed route, so an endpoint with a path, including `/v1/metrics`, is refused. gRPC header names are lowercased. `max_series` limits user, guest, processor, and DASD series from one capture. `metrics` is `true` or `false`.
 
 `--replay FILE` reads a binary capture of synthetic frames and exports one snapshot unless `--interval` is set; `flush_interval_ms` in `--config` does not repeat it. `--generate-frames FILE` writes a deterministic capture of the system, processor, storage, user, and DASD domains. `--seed` defaults to 1. Neither command opens `/dev/monreader`.
 
 OTLP batches are kept in a bounded queue (`--queue-size`, default 8). A full queue drops the oldest batch. A collector that resets or refuses the connection is retried with exponential backoff (`--backoff-initial-ms`, `--backoff-max-ms`). `SIGTERM` and `SIGINT` flush the queue before exit (`--flush-timeout`, default 10 seconds). A batch the collector refuses for good (for example HTTP 401), or stores only in part, is not retried; the reason is printed. Samples that could not be delivered are counted and the one-shot path exits non-zero.
 
-`--health-addr HOST:PORT` serves `GET /healthz` (`ok`) and `GET /metrics` with `zvm_exporter_scrape_duration_seconds`, `zvm_exporter_samples_exported_total`, `zvm_exporter_samples_dropped_total`, and `zvm_exporter_buffer_depth`. The listener is off unless the flag is set.
+`--health-addr HOST:PORT` serves `GET /healthz` (`ok`). `--metrics` also serves `GET /metrics` as OpenMetrics, with `zvm_exporter_scrape_duration_seconds`, `zvm_exporter_samples_exported_total`, `zvm_exporter_samples_dropped_total`, and `zvm_exporter_buffer_depth`. The listener is off unless `--health-addr` is set. `--validate-config` checks the file, the endpoint, the CA bundle, and that every header variable is set and every token file is readable, then exits. Run it with the environment of the service. `--dump-schema` prints the JSON metric catalog. `--max-series` defaults to 4096.
 
 ## Tests
 

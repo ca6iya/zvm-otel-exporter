@@ -67,6 +67,11 @@ fn run(args: Vec<String>) -> Result<()> {
     let mut replay = None;
     let mut seed = 1_u64;
     let mut seed_set = false;
+    let mut protocol = otlp::Protocol::Http;
+    let mut max_series = 4096_usize;
+    let mut metrics = false;
+    let mut validate_config = false;
+    let mut dump_schema = false;
     let mut export = ExportOptions {
         queue_size: 8,
         backoff_initial: Duration::from_secs(1),
@@ -121,10 +126,27 @@ fn run(args: Vec<String>) -> Result<()> {
             "--otlp-header" => {
                 let raw = need(&args, &mut index, arg)?;
                 let (name, value) = raw.split_once('=').ok_or_else(|| {
-                    Error::new("--otlp-header must be Name=value or Name=bearer-env:VARIABLE")
+                    Error::new(
+                        "--otlp-header must be Name=value, Name=bearer-env:VARIABLE, or Name=bearer-file:PATH",
+                    )
                 })?;
                 headers.push(otlp::Header::parse(name, value)?);
             }
+            "--otlp-protocol" => {
+                let value = need(&args, &mut index, arg)?;
+                protocol = otlp::Protocol::parse(&value)
+                    .ok_or_else(|| Error::new("--otlp-protocol must be http or grpc"))?;
+            }
+            "--max-series" => {
+                let value = whole(&need(&args, &mut index, arg)?, "--max-series")?;
+                if !(1..=100_000).contains(&value) {
+                    return Err(Error::new("--max-series must be from 1 to 100000"));
+                }
+                max_series = value as usize;
+            }
+            "--metrics" => metrics = true,
+            "--validate-config" => validate_config = true,
+            "--dump-schema" => dump_schema = true,
             "--otlp-ca-file" => ca_file = Some(need(&args, &mut index, arg)?),
             "--flush-timeout" => {
                 let seconds = whole(&need(&args, &mut index, arg)?, "--flush-timeout")?;
@@ -144,17 +166,26 @@ fn run(args: Vec<String>) -> Result<()> {
         }
         index += 1;
     }
+    if dump_schema {
+        if validate_config {
+            return Err(Error::new("pass either --dump-schema or --validate-config"));
+        }
+        println!("{}", contract::schema_json());
+        return Ok(());
+    }
     if seed_set && (seed == 0 || generate.is_none()) {
         return Err(Error::new(
             "--seed must be at least 1 and requires --generate-frames",
         ));
     }
-    if let Some(path) = &generate {
-        let bytes = zvm_agent::monitor::synthetic_capture(seed);
-        std::fs::write(path, &bytes).map_err(|_| Error::new(format!("cannot write {path}")))?;
-        eprintln!("zvm-agent: wrote {} monitor bytes to {path}", bytes.len());
-        if replay.is_none() {
-            return Ok(());
+    if !validate_config {
+        if let Some(path) = &generate {
+            let bytes = zvm_agent::monitor::synthetic_capture(seed);
+            std::fs::write(path, &bytes).map_err(|_| Error::new(format!("cannot write {path}")))?;
+            eprintln!("zvm-agent: wrote {} monitor bytes to {path}", bytes.len());
+            if replay.is_none() {
+                return Ok(());
+            }
         }
     }
     if replay.is_some() && (paths.monitor_file.is_some() || paths.monitor_frames.is_some()) {
@@ -195,6 +226,9 @@ fn run(args: Vec<String>) -> Result<()> {
         headers,
         ca,
         timeout: export.post_timeout,
+        protocol,
+        max_series,
+        metrics,
     };
     if let Some(path) = &config_path {
         let overlay = config::load_file(Path::new(path), &live)?;
@@ -204,16 +238,34 @@ fn run(args: Vec<String>) -> Result<()> {
         }
         live = overlay.settings;
     }
-    if live.endpoint.is_none() {
+    if live.endpoint.is_none() && !validate_config {
         print = true;
     }
+    if live.metrics && export.health_addr.is_none() {
+        return Err(Error::new("--metrics requires --health-addr"));
+    }
+    if let Some(endpoint) = &live.endpoint {
+        otlp::check_route(endpoint, live.protocol)?;
+    }
+    // Without an endpoint the snapshot is only printed, so no token is needed.
+    if validate_config || live.endpoint.is_some() {
+        otlp::check_headers(&live.headers)?;
+    }
+    if validate_config {
+        eprintln!("zvm-agent: configuration ok");
+        return Ok(());
+    }
     paths.domains = live.domains;
+    paths.max_series = live.max_series;
     signals::install();
     let stats = Arc::new(Stats::default());
     let health_server = match &export.health_addr {
         Some(addr) => {
-            let server = health::spawn(addr, Arc::clone(&stats))?;
+            let server = health::spawn(addr, Arc::clone(&stats), live.metrics)?;
             eprintln!("zvm-agent: health http://{}/healthz", server.addr);
+            if live.metrics {
+                eprintln!("zvm-agent: metrics http://{}/metrics", server.addr);
+            }
             Some(server)
         }
         None => None,
@@ -245,6 +297,8 @@ fn run(args: Vec<String>) -> Result<()> {
                 &mut unknown_starts,
                 &mut dispatch_hist,
                 &mut scrape_hist,
+                &stats,
+                export.health_addr.is_some(),
             );
             // An idle export waits for the next scrape, which may now be
             // sooner. A retry keeps its backoff.
@@ -263,6 +317,7 @@ fn run(args: Vec<String>) -> Result<()> {
                     break;
                 }
             };
+            stats.add_dropped(snapshot.cardinality_dropped());
             let elapsed = began.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
             stats.set_scrape_ns(elapsed);
             let now = snapshot::unix_nanos();
@@ -469,16 +524,28 @@ fn reload_config(
     unknown_starts: &mut snapshot::UnknownStarts,
     dispatch_hist: &mut Histogram,
     scrape_hist: &mut Histogram,
+    stats: &Stats,
+    has_health_addr: bool,
 ) {
     let Some(path) = config_path else {
         eprintln!("zvm-agent: SIGHUP ignored; pass --config to enable reload");
         return;
     };
-    match config::load_file(Path::new(path), live) {
+    match config::load_file(Path::new(path), live).and_then(|overlay| {
         // Queued batches and cumulative counts belong to the first collector.
-        Ok(overlay) if overlay.settings.endpoint != live.endpoint => {
-            eprintln!("zvm-agent: config reload refused: restart to apply the new endpoint");
+        if overlay.settings.endpoint != live.endpoint || overlay.settings.protocol != live.protocol
+        {
+            return Err(Error::new("restart to apply the new endpoint or protocol"));
         }
+        if overlay.settings.metrics && !has_health_addr {
+            return Err(Error::new("--metrics requires --health-addr"));
+        }
+        if let Some(endpoint) = &overlay.settings.endpoint {
+            otlp::check_route(endpoint, overlay.settings.protocol)?;
+            otlp::check_headers(&overlay.settings.headers)?;
+        }
+        Ok(overlay)
+    }) {
         Ok(overlay) => {
             if overlay.settings.temporality != live.temporality {
                 unknown_starts.reset_delta();
@@ -493,18 +560,22 @@ fn reload_config(
                 backoff.reset();
                 *next_export = Instant::now();
             }
+            stats.set_serve_metrics(overlay.settings.metrics);
             ring.set_capacity(overlay.settings.batch_size);
             *live = overlay.settings;
             *pause = live.flush_interval;
             paths.domains = live.domains;
+            paths.max_series = live.max_series;
             eprintln!(
-                "zvm-agent: reloaded config (batch {}, interval {}ms, {}, domains {}, headers {}, timeout {}ms)",
+                "zvm-agent: reloaded config (batch {}, interval {}ms, {}, domains {}, headers {}, timeout {}ms, {}, max_series {})",
                 live.batch_size,
                 live.flush_interval.as_millis(),
                 live.temporality.name(),
                 live.domains.names(),
                 live.headers.len(),
-                live.timeout.as_millis()
+                live.timeout.as_millis(),
+                live.protocol.name(),
+                live.max_series
             );
         }
         Err(err) => eprintln!("zvm-agent: config reload failed: {err}"),
@@ -558,10 +629,12 @@ zvm-agent reads this Linux guest and exports OTLP metrics.
 
   zvm-agent [--once] [--print] [--otlp-endpoint http://host:4318]
             [--interval SECONDS] [--otlp-timeout SECONDS]
-            [--otlp-header Name=value] [--otlp-ca-file PATH]
+            [--otlp-protocol http|grpc] [--otlp-header Name=value]
+            [--otlp-ca-file PATH] [--max-series N]
             [--queue-size N] [--backoff-initial-ms N] [--backoff-max-ms N]
-            [--flush-timeout SECONDS] [--health-addr HOST:PORT]
-            [--config PATH] [--temporality cumulative|delta]
+            [--flush-timeout SECONDS] [--health-addr HOST:PORT] [--metrics]
+            [--config PATH] [--validate-config] [--dump-schema]
+            [--temporality cumulative|delta]
             [--domains guest,system,processor,storage,user,dasd]
             [--proc-root PATH] [--sysinfo PATH] [--hypfs PATH]
             [--monitor-file PATH] [--monitor-frames PATH]
@@ -581,21 +654,32 @@ OTLP batches sit in a bounded queue. A collector that is down is retried
 with exponential backoff. SIGTERM and SIGINT flush that queue before exit.
 SIGHUP reloads --config (batch size, flush interval, temporality, enabled
 domains, headers, CA bundle, and timeout) without dropping batches already
-queued and without restarting /healthz. A file with a new endpoint is
-refused as a whole; restart instead. A request that has started keeps the
+queued and without restarting /healthz. A file with a new endpoint or
+protocol is refused as a whole; restart instead. A request that has started keeps the
 headers and timeout it copied at the start. --temporality is
 cumulative or delta. Histograms use explicit buckets. Cumulative is the default.
 
---otlp-endpoint accepts http:// and https://. https:// verifies the collector
-with the CA bundle from --otlp-ca-file or ca_file in --config, or with the
-public roots when no bundle is set. --otlp-header is Name=value. A value of
-env:VARIABLE or bearer-env:VARIABLE is read from the environment when the
-request is sent, so the token is not stored in the config file. The same keys
-in --config are header.Name, ca_file, and timeout_ms.
+--otlp-endpoint accepts http:// and https://. --otlp-protocol is http (OTLP
+JSON, the default) or grpc (one unary MetricsService call). https:// verifies
+the collector with the CA bundle from --otlp-ca-file or ca_file in --config,
+or with the public roots when no bundle is set. --otlp-header is Name=value.
+A value of env:VARIABLE or bearer-env:VARIABLE is read from the environment
+when the request is sent. bearer-file:PATH is read from that file on every
+request, so a token rotated on disk is picked up without a reload. gRPC
+header names are lowercased. The token is not stored in the config file. The
+same keys in --config are header.Name, ca_file, timeout_ms, protocol,
+max_series, and metrics.
+
+--max-series caps user, guest, processor, and DASD series from a capture.
+Extra ids are counted on zvm.monitor.decode with state cardinality and are
+not kept. --metrics serves GET /metrics as OpenMetrics next to /healthz and
+requires --health-addr. --validate-config checks the config syntax, the CA
+bundle, and that each header variable and bearer-file can be read, then
+exits. --dump-schema prints the JSON metric catalog.
 
 --replay FILE reads a binary capture and runs one export unless --interval is
-set; flush_interval_ms in --config does not repeat it. --generate-frames FILE writes a deterministic capture of every decoded
-domain. --seed selects that capture and defaults to 1. --replay does not open
+set; flush_interval_ms in --config does not repeat it. --generate-frames FILE
+writes a deterministic capture of every decoded domain. --seed selects that capture and defaults to 1. --replay does not open
 /dev/monreader.
 
 zvm.linux.cpu.time is /proc/stat. zvm.linux.hypfs.guest.cpu.time is DIAG 2FC.

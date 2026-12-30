@@ -19,8 +19,33 @@ use crate::error::{Error, Result};
 use crate::histogram::{HistogramSeries, Temporality};
 use crate::snapshot::{Kind, Point, Snapshot};
 
+/// `http` posts OTLP JSON. `grpc` posts one unary MetricsService call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    Http,
+    Grpc,
+}
+
+impl Protocol {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "http" => Some(Self::Http),
+            "grpc" => Some(Self::Grpc),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Grpc => "grpc",
+        }
+    }
+}
+
 /// One header. `env:NAME` and `bearer-env:NAME` are read from the environment
-/// on each export so a reload can point at a different variable.
+/// on each export. `bearer-file:PATH` is read from that file on each export
+/// so a token rotated on disk is used by the next request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Header {
     pub name: String,
@@ -32,6 +57,7 @@ enum HeaderSource {
     Literal(String),
     Env(String),
     BearerEnv(String),
+    BearerFile(String),
 }
 
 impl Header {
@@ -41,7 +67,10 @@ impl Header {
             return Err(Error::new("OTLP header name is invalid"));
         }
         let value = value.trim();
-        let source = if let Some(var) = value.strip_prefix("bearer-env:") {
+        let source = if let Some(path) = value.strip_prefix("bearer-file:") {
+            check_bearer_path(path)?;
+            HeaderSource::BearerFile(path.to_string())
+        } else if let Some(var) = value.strip_prefix("bearer-env:") {
             check_env_name(var)?;
             HeaderSource::BearerEnv(var.to_string())
         } else if let Some(var) = value.strip_prefix("env:") {
@@ -63,6 +92,7 @@ impl Header {
             HeaderSource::Literal(value) => value.clone(),
             HeaderSource::Env(var) => env_value(var)?,
             HeaderSource::BearerEnv(var) => format!("Bearer {}", env_value(var)?),
+            HeaderSource::BearerFile(path) => format!("Bearer {}", read_token_file(path)?),
         };
         if !value_bytes_ok(&value) {
             return Err(Error::new(format!(
@@ -72,6 +102,21 @@ impl Header {
         }
         Ok((self.name.clone(), value))
     }
+
+    /// Read a `bearer-file` token once. A missing or empty file fails the
+    /// reload, and the previous settings stay in place.
+    pub fn validate_source(&self) -> Result<()> {
+        if let HeaderSource::BearerFile(path) = &self.source {
+            let _token = read_token_file(path)?;
+        }
+        Ok(())
+    }
+}
+
+/// Check that every header value can be read now: the variables are set and
+/// the token files are readable. Error text names the source, not the value.
+pub fn check_headers(headers: &[Header]) -> Result<()> {
+    resolve_headers(headers).map(|_| ())
 }
 
 fn valid_header_name(name: &str) -> bool {
@@ -87,6 +132,43 @@ fn valid_header_name(name: &str) -> bool {
         && !name.eq_ignore_ascii_case("content-type")
         && !name.eq_ignore_ascii_case("connection")
         && !name.eq_ignore_ascii_case("transfer-encoding")
+}
+
+fn check_bearer_path(path: &str) -> Result<()> {
+    if path.is_empty() || path.len() > 4096 || path.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+    {
+        return Err(Error::new("OTLP bearer token path is invalid"));
+    }
+    Ok(())
+}
+
+fn read_token_file(path: &str) -> Result<String> {
+    // Opening a FIFO blocks until a writer appears, past any deadline.
+    if !std::path::Path::new(path).is_file() {
+        return Err(Error::new(format!(
+            "OTLP bearer token file could not be read: {path} is not a regular file"
+        )));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|_| Error::new(format!("OTLP bearer token file could not be read: {path}")))?;
+    let mut bytes = Vec::new();
+    std::io::Read::take(file, 4097)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::new(format!("OTLP bearer token file could not be read: {path}")))?;
+    if bytes.len() > 4096 {
+        return Err(Error::new(format!(
+            "OTLP bearer token file is invalid: {path}"
+        )));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| Error::new(format!("OTLP bearer token file is invalid: {path}")))?;
+    let token = text.trim().to_string();
+    if !value_bytes_ok(&token) || !value_bytes_ok(&format!("Bearer {token}")) {
+        return Err(Error::new(format!(
+            "OTLP bearer token file {path} is invalid"
+        )));
+    }
+    Ok(token)
 }
 
 fn check_env_name(name: &str) -> Result<()> {
@@ -145,6 +227,7 @@ pub struct ExportTarget {
     pub timeout: Duration,
     pub headers: Vec<Header>,
     pub ca: Option<CaBundle>,
+    pub protocol: Protocol,
 }
 
 pub fn metrics_json(snapshot: &Snapshot, now_ns: u64, temporality: Temporality) -> String {
@@ -188,6 +271,7 @@ pub fn post_metrics(endpoint: &str, body: &str, timeout: Duration) -> Result<()>
             timeout,
             headers: Vec::new(),
             ca: None,
+            protocol: Protocol::Http,
         },
         body,
     )
@@ -198,8 +282,42 @@ pub fn post_export(target: &ExportTarget, body: &str) -> Result<()> {
     if target.timeout.is_zero() {
         return Err(Error::new("OTLP export timed out"));
     }
+    check_route(&target.endpoint, target.protocol)?;
     let headers = resolve_headers(&target.headers)?;
     let url = parse_http(&target.endpoint)?;
+    if target.protocol == Protocol::Grpc {
+        let message = crate::grpc::message_from_json(body.as_bytes());
+        let authority = if url.host.contains(':') {
+            format!("[{}]:{}", url.host, url.port)
+        } else {
+            format!("{}:{}", url.host, url.port)
+        };
+        let scheme = if url.https { "https" } else { "http" };
+        let lowered: Vec<(String, String)> = headers
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+            .collect();
+        let raw = connect_timeout(
+            &url.host,
+            url.port,
+            deadline.saturating_duration_since(Instant::now()),
+        )?;
+        let mut stream = DeadlineStream::new(raw, deadline);
+        if url.https {
+            let mut tls = tls_wrap_alpn(&url.host, stream, target.ca.as_ref(), &["h2"])?;
+            return crate::grpc::exchange_until(
+                &mut tls, &authority, scheme, &lowered, &message, deadline,
+            );
+        }
+        return crate::grpc::exchange_until(
+            &mut stream,
+            &authority,
+            scheme,
+            &lowered,
+            &message,
+            deadline,
+        );
+    }
     let raw = connect_timeout(
         &url.host,
         url.port,
@@ -386,7 +504,19 @@ fn tls_wrap<S: Read + Write>(
     stream: S,
     ca: Option<&CaBundle>,
 ) -> Result<native_tls::TlsStream<S>> {
+    tls_wrap_alpn(host, stream, ca, &[])
+}
+
+fn tls_wrap_alpn<S: Read + Write>(
+    host: &str,
+    stream: S,
+    ca: Option<&CaBundle>,
+    alpns: &[&str],
+) -> Result<native_tls::TlsStream<S>> {
     let mut builder = native_tls::TlsConnector::builder();
+    if !alpns.is_empty() {
+        builder.request_alpns(alpns);
+    }
     if let Some(ca) = ca {
         for cert in ca.certificates()? {
             builder.add_root_certificate(cert);
@@ -613,6 +743,20 @@ struct HttpUrl {
 
 pub fn check_endpoint(endpoint: &str) -> Result<()> {
     let _ = parse_http(endpoint)?;
+    Ok(())
+}
+
+/// gRPC always calls the MetricsService route, so a path in the endpoint would
+/// be ignored and the data could reach another backend behind a gateway.
+pub fn check_route(endpoint: &str, protocol: Protocol) -> Result<()> {
+    parse_http(endpoint)?;
+    let after_scheme = endpoint.split_once("://").map_or("", |(_, rest)| rest);
+    let path = after_scheme.split_once('/').map_or("", |(_, path)| path);
+    if protocol == Protocol::Grpc && !path.is_empty() {
+        return Err(Error::new(
+            "OTLP endpoint must not have a path when the protocol is grpc",
+        ));
+    }
     Ok(())
 }
 
@@ -1017,6 +1161,7 @@ mod tests {
                 timeout: Duration::from_secs(2),
                 headers: vec![header],
                 ca: None,
+                protocol: Protocol::Http,
             },
             "{}",
         )
@@ -1025,6 +1170,20 @@ mod tests {
         let text = handle.join().unwrap();
         assert!(text.contains("Authorization: Bearer unit-test-token\r\n"));
         assert!(!text.contains("bearer-env:"));
+    }
+
+    #[test]
+    fn grpc_refuses_an_endpoint_path_it_would_ignore() {
+        for routed in [
+            "https://gateway.example/tenant-a/otlp",
+            "https://gateway.example/v1/metrics",
+        ] {
+            assert!(check_route(routed, Protocol::Http).is_ok());
+            assert!(check_route(routed, Protocol::Grpc).is_err());
+        }
+        for plain in ["https://gateway.example", "https://gateway.example:4317/"] {
+            assert!(check_route(plain, Protocol::Grpc).is_ok(), "{plain}");
+        }
     }
 
     #[test]
@@ -1039,6 +1198,7 @@ mod tests {
                     Header::parse("Authorization", "bearer-env:ZVM_AGENT_OTLP_TOKEN").unwrap(),
                 ],
                 ca: None,
+                protocol: Protocol::Http,
             },
             "{}",
         )
@@ -1144,6 +1304,7 @@ mod tests {
                     Header::parse("Authorization", "bearer-env:ZVM_AGENT_OTLP_TOKEN").unwrap(),
                 ],
                 ca: Some(ca),
+                protocol: Protocol::Http,
             },
             "{}",
         )
@@ -1157,6 +1318,7 @@ mod tests {
                 timeout: Duration::from_secs(3),
                 headers: Vec::new(),
                 ca: None,
+                protocol: Protocol::Http,
             },
             "{}",
         );
@@ -1242,6 +1404,7 @@ mod tests {
                 timeout: Duration::from_millis(200),
                 headers: Vec::new(),
                 ca: None,
+                protocol: Protocol::Http,
             },
             "{}",
         )
@@ -1252,6 +1415,22 @@ mod tests {
             "TLS handshake ignored deadline: {elapsed:?} ({err})"
         );
         let _ = handle.join();
+    }
+
+    #[test]
+    fn bearer_file_validation_counts_bearer_prefix_against_4096_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "zvm-agent-bearer-cap-{}-{}",
+            std::process::id(),
+            port_salt()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("token");
+        std::fs::write(&path, "a".repeat(4090)).unwrap();
+        let header =
+            Header::parse("Authorization", &format!("bearer-file:{}", path.display())).unwrap();
+        assert!(header.validate_source().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn port_salt() -> u16 {
