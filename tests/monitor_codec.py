@@ -184,13 +184,16 @@ def _overlaps_later_frames(data: bytes, start: int, end: int) -> bool:
     """Whether frames that start inside start..end lead past end.
 
     A frame that ends inside is payload that only looks like one, and so is one
-    that runs past an end where the next intact frame or the cut-off last one
-    starts. Frames of an unknown type count as well.
+    that runs past an end where the next intact frame starts. Frames of an
+    unknown type count as well, unless the cut-off last frame may start at end.
     """
 
-    if _frame_end(data, end) is not None or _cut_off_by_the_end(data, end):
+    if _frame_end(data, end) is not None:
         return False
+    cut_off = _cut_off_by_the_end(data, end)
     for first in range(start + 1, end):
+        if cut_off and _known_frame_end(data, first) is None:
+            continue
         at: int | None = first
         while at is not None and at < end:
             at = _frame_end(data, at)

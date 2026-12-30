@@ -331,6 +331,14 @@
       "truncated": 1,
       "unknown": 0,
       "expect": "zvm.monitor.system.cpu.count=17 zvm.monitor.system.cpu.utilization=0.632578"
+    },
+    {
+      "name": "cut-header-look-alike-in-payload",
+      "hex": "0011a7021001001da702120100000e00000018a7020000000000000000000000000018",
+      "skipped": 0,
+      "truncated": 1,
+      "unknown": 0,
+      "expect": "zvm.monitor.paging.allocated=1008806316944589312 zvm.monitor.paging.used=0 zvm.monitor.paging.rate=0 zvm.monitor.paging.utilization=0"
     }
   ]
 }

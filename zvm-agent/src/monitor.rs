@@ -417,14 +417,18 @@ fn hides_a_frame(bytes: &[u8], start: usize, end: usize) -> bool {
 /// A cut-off frame can borrow bytes from the frames after it and still look
 /// complete, because the checksum is one byte. Those frames then run past its
 /// end. A frame that ends inside is payload that only looks like one, and so is
-/// one that runs past an `end` where the next intact frame or the cut-off last
-/// one starts. Frames of an unknown type count as well.
+/// one that runs past an `end` where the next intact frame starts. Frames of an
+/// unknown type count as well, unless the cut-off last frame may start at `end`.
 fn overlaps_later_frames(bytes: &[u8], start: usize, end: usize) -> bool {
     let frame_end = |at| known_frame_end(bytes, at).or_else(|| unknown_frame_end(bytes, at));
-    if frame_end(end).is_some() || cut_off_by_the_end(bytes, end) {
+    if frame_end(end).is_some() {
         return false;
     }
+    let cut_off = cut_off_by_the_end(bytes, end);
     (start + 1..end).any(|mut at| {
+        if cut_off && known_frame_end(bytes, at).is_none() {
+            return false;
+        }
         while at < end {
             match frame_end(at) {
                 Some(next) => at = next,
