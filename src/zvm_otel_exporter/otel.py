@@ -9,6 +9,7 @@ scrape snapshot, so Prometheus and OTLP publish the same numbers.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
@@ -22,9 +23,11 @@ from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
 
 from zvm_otel_exporter import __version__
+from zvm_otel_exporter.batch import ExporterStats, QueuedMetricExporter
 from zvm_otel_exporter.catalog import CATALOG
 from zvm_otel_exporter.config import OtlpConfig
 from zvm_otel_exporter.models import samples_for_export
+from zvm_otel_exporter.transport import OutcomeRecorder, record_grpc, recording_session
 
 
 class SnapshotStore:
@@ -50,9 +53,14 @@ class SnapshotStore:
 @dataclass
 class OtelRuntime:
     provider: MeterProvider
+    exporter: QueuedMetricExporter
 
     def force_flush(self, timeout_millis: int = 10000) -> bool:
-        return self.provider.force_flush(timeout_millis=timeout_millis)
+        deadline = time.monotonic() + timeout_millis / 1000
+        collected = self.provider.force_flush(timeout_millis=timeout_millis)
+        remaining = max(0.0, deadline - time.monotonic())
+        drained = self.exporter.force_flush(timeout_millis=remaining * 1000)
+        return collected is not False and drained
 
     def shutdown(self) -> None:
         self.provider.shutdown()
@@ -147,27 +155,40 @@ def start_otel(
     store: SnapshotStore,
     export_interval_ms: int,
     resource_attributes: dict[str, str] | None = None,
+    stats: ExporterStats | None = None,
 ) -> OtelRuntime:
     endpoint = metrics_endpoint(config.endpoint, config.protocol)
     headers = dict(config.headers)
+    recorder = OutcomeRecorder()
     if config.protocol == "grpc":
         insecure = config.insecure or endpoint.startswith("http://")
-        exporter = GrpcExporter(
+        inner = GrpcExporter(
             endpoint=endpoint,
             insecure=insecure,
             headers=headers or None,
             timeout=config.timeout,
         )
+        record_grpc(inner, recorder)
     else:
         from opentelemetry.exporter.otlp.proto.http.metric_exporter import (
             OTLPMetricExporter as HttpExporter,
         )
 
-        exporter = HttpExporter(
+        inner = HttpExporter(
             endpoint=endpoint,
             headers=headers or None,
             timeout=config.timeout,
+            session=recording_session(recorder),
         )
+    exporter = QueuedMetricExporter(
+        inner,
+        capacity=config.queue_size,
+        initial=config.backoff_initial,
+        maximum=config.backoff_max,
+        timeout_millis=max(1, int(config.timeout * 1000)),
+        stats=stats,
+        recorder=recorder,
+    )
     reader = PeriodicExportingMetricReader(
         exporter,
         export_interval_millis=export_interval_ms,
@@ -184,7 +205,7 @@ def start_otel(
     )
     meter = provider.get_meter("zvm-otel-exporter", __version__)
     _register(meter, store)
-    return OtelRuntime(provider)
+    return OtelRuntime(provider, exporter)
 
 
 def _register(meter, store: SnapshotStore) -> None:

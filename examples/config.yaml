@@ -45,6 +45,10 @@ otlp:
   protocol: grpc
   insecure: true
   timeout: 10
+  # Oldest batches are dropped when the queue is full. Delays are seconds.
+  queue_size: 8
+  backoff_initial: 1
+  backoff_max: 60
   headers: {}
 
 collectors:

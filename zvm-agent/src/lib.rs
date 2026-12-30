@@ -9,9 +9,12 @@
 
 pub mod contract;
 pub mod error;
+pub mod health;
 pub mod hypfs;
 pub mod monitor;
 pub mod otlp;
 pub mod procfs;
+pub mod queue;
+pub mod signals;
 pub mod snapshot;
 pub mod sysinfo;

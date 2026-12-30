@@ -5,8 +5,11 @@
 //! HTTPS is left to a local collector. This client speaks plain HTTP so the
 //! process has no TLS stack and no token handling.
 
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::Mutex;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
@@ -37,14 +40,17 @@ pub fn metrics_json(snapshot: &Snapshot, now_ns: u64) -> String {
 }
 
 pub fn post_metrics(endpoint: &str, body: &str, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    if timeout.is_zero() {
+        return Err(Error::new("OTLP export timed out"));
+    }
     let url = parse_http(endpoint)?;
-    let mut stream = connect_timeout(&url.host, url.port, timeout)?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|_| Error::new("cannot set read timeout"))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|_| Error::new("cannot set write timeout"))?;
+    let raw = connect_timeout(
+        &url.host,
+        url.port,
+        deadline.saturating_duration_since(Instant::now()),
+    )?;
+    let mut stream = DeadlineStream::new(raw, deadline);
     let request = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}",
         path = url.path,
@@ -53,36 +59,208 @@ pub fn post_metrics(endpoint: &str, body: &str, timeout: Duration) -> Result<()>
         len = body.len(),
         body = body,
     );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|_| Error::new("cannot write OTLP request"))?;
-    let mut response = Vec::new();
-    stream
-        .take(RESPONSE_CAP)
-        .read_to_end(&mut response)
-        .map_err(|_| Error::new("cannot read OTLP response"))?;
-    let truncated = response.len() == RESPONSE_CAP as usize;
+    stream.write_all(request.as_bytes()).map_err(|err| {
+        if err.kind() == ErrorKind::TimedOut || err.kind() == ErrorKind::WouldBlock {
+            Error::new("OTLP export timed out")
+        } else {
+            Error::new("cannot write OTLP request")
+        }
+    })?;
+    let response = read_response(&mut stream)?;
+    let truncated = is_truncated(&response);
     let response = String::from_utf8_lossy(&response);
     let status = response.split_whitespace().nth(1).unwrap_or("0");
     if !status.starts_with('2') {
-        return Err(Error::new(format!("OTLP export returned HTTP {status}")));
+        let message = format!("OTLP export returned HTTP {status}");
+        if status == "429" || status.starts_with('5') || status == "0" {
+            return Err(Error::new(message));
+        }
+        return Err(Error::terminal(message));
     }
     let rejected = rejected_data_points(&response, truncated)?;
     if rejected > 0 {
-        return Err(Error::new(format!(
-            "OTLP export rejected {rejected} data points"
-        )));
+        return Err(Error::partial(rejected));
     }
     Ok(())
 }
 
+pub(crate) struct DeadlineStream {
+    inner: TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineStream {
+    pub(crate) fn new(inner: TcpStream, deadline: Instant) -> Self {
+        Self { inner, deadline }
+    }
+
+    fn remaining(&self) -> std::io::Result<Duration> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "OTLP export timed out",
+            ));
+        }
+        Ok(remaining)
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.remaining()?;
+        self.inner.set_read_timeout(Some(remaining))?;
+        self.inner.read(buf)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.remaining()?;
+        self.inner.set_write_timeout(Some(remaining))?;
+        let chunk = buf.len().min(WRITE_CHUNK);
+        self.inner.write(&buf[..chunk])
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let remaining = self.remaining()?;
+        self.inner.set_write_timeout(Some(remaining))?;
+        self.inner.flush()
+    }
+}
+
+const WRITE_CHUNK: usize = 16 * 1024;
+
+fn read_response(stream: &mut dyn Read) -> Result<Vec<u8>> {
+    let mut response = Vec::new();
+    let mut buf = [0_u8; 1024];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = (RESPONSE_CAP as usize).saturating_sub(response.len());
+                if room == 0 {
+                    break;
+                }
+                let take = n.min(room);
+                response.extend_from_slice(&buf[..take]);
+                if response.len() == RESPONSE_CAP as usize || response_complete(&response) {
+                    break;
+                }
+            }
+            Err(err)
+                if err.kind() == ErrorKind::TimedOut || err.kind() == ErrorKind::WouldBlock =>
+            {
+                return Err(Error::new("OTLP export timed out"));
+            }
+            Err(_) => return Err(Error::new("cannot read OTLP response")),
+        }
+    }
+    Ok(response)
+}
+
 const RESPONSE_CAP: u64 = 8192;
 
+/// Whether the read stopped at the cap before the end of the response.
+fn is_truncated(response: &[u8]) -> bool {
+    response.len() == RESPONSE_CAP as usize && !response_complete(response)
+}
+
+/// Whether the whole response has arrived, by its own framing. A collector
+/// that answers and then resets the connection has still answered.
+fn response_complete(response: &[u8]) -> bool {
+    let Some(split) = response.windows(4).position(|part| part == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&response[..split]).to_ascii_lowercase();
+    let body = &response[split + 4..];
+    let field = |name: &str| {
+        head.lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.trim() == name)
+            .map(|(_, value)| value.trim().to_string())
+    };
+    if let Some(coding) = field("transfer-encoding") {
+        return coding.ends_with("chunked") && chunks_complete(body);
+    }
+    match field("content-length").map(|value| value.parse::<usize>()) {
+        Some(Ok(length)) => body.len() >= length,
+        _ => false,
+    }
+}
+
+fn chunks_complete(mut body: &[u8]) -> bool {
+    loop {
+        let Some(end) = body.windows(2).position(|part| part == b"\r\n") else {
+            return false;
+        };
+        let line = String::from_utf8_lossy(&body[..end]);
+        let digits = line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(digits, 16) else {
+            return false;
+        };
+        if size == 0 {
+            return true;
+        }
+        let Some(rest) = size.checked_add(end + 4).and_then(|used| body.get(used..)) else {
+            return false;
+        };
+        body = rest;
+    }
+}
+
+type Addresses = Option<Vec<SocketAddr>>;
+
+/// A lookup that outlived the export that started it, with its `host:port`.
+type Stalled = Mutex<Option<(String, Receiver<Addresses>)>>;
+
+static STALLED_LOOKUP: Stalled = Mutex::new(None);
+
+/// Runs a name lookup for at most `timeout`. The system call has no deadline
+/// of its own, so a stalled lookup stays on its thread. The next export for
+/// the same target waits for that one instead of starting another.
+fn resolve_within<F>(stalled: &Stalled, target: &str, timeout: Duration, lookup: F) -> Addresses
+where
+    F: FnOnce() -> Addresses + Send + 'static,
+{
+    let left = stalled.lock().ok()?.take_if(|(name, _)| name == target);
+    let receiver = match left {
+        Some((_, receiver)) => receiver,
+        None => {
+            let (sender, receiver) = mpsc::channel();
+            thread::Builder::new()
+                .name("otlp-resolve".to_string())
+                .spawn(move || {
+                    let _ = sender.send(lookup());
+                })
+                .ok()?;
+            receiver
+        }
+    };
+    match receiver.recv_timeout(timeout) {
+        Ok(found) => found,
+        Err(RecvTimeoutError::Timeout) => {
+            *stalled.lock().ok()? = Some((target.to_string(), receiver));
+            None
+        }
+        Err(RecvTimeoutError::Disconnected) => None,
+    }
+}
+
 fn connect_timeout(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
-    let addrs = (host, port)
-        .to_socket_addrs()
-        .map_err(|_| Error::new(format!("cannot resolve {host}:{port}")))?;
     let deadline = Instant::now() + timeout;
+    let addrs = match host.parse::<IpAddr>() {
+        Ok(ip) => vec![SocketAddr::new(ip, port)],
+        Err(_) => {
+            let name = host.to_string();
+            let target = format!("{host}:{port}");
+            resolve_within(&STALLED_LOOKUP, &target, timeout, move || {
+                Some((name.as_str(), port).to_socket_addrs().ok()?.collect())
+            })
+            .ok_or_else(|| Error::new(format!("cannot resolve {host}:{port}")))?
+        }
+    };
     let mut saw_address = false;
     for addr in addrs {
         saw_address = true;
@@ -107,7 +285,7 @@ fn rejected_data_points(response: &str, truncated: bool) -> Result<u64> {
         .unwrap_or("");
     match rejected_count(body) {
         Some(count) => Ok(count),
-        None if truncated => Err(Error::new(
+        None if truncated => Err(Error::terminal(
             "OTLP response was truncated before rejectedDataPoints could be read",
         )),
         None => Ok(0),
@@ -118,6 +296,8 @@ fn rejected_count(body: &str) -> Option<u64> {
     const KEY: &str = "\"rejectedDataPoints\"";
     let rest = body.split_once(KEY)?.1.trim_start();
     let rest = rest.strip_prefix(':')?.trim_start();
+    // OTLP/JSON writes a 64-bit integer as a string; a bare number is also valid.
+    let rest = rest.strip_prefix('"').unwrap_or(rest);
     let digits = rest
         .chars()
         .take_while(|ch| ch.is_ascii_digit())
@@ -242,7 +422,41 @@ mod tests {
     use crate::snapshot::{Kind, Point, Snapshot};
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::thread;
+
+    #[test]
+    fn a_stalled_name_lookup_ends_at_the_deadline() {
+        let (release, stalled) = mpsc::channel::<()>();
+        let began = Instant::now();
+        let slot = Stalled::default();
+        let address: SocketAddr = "127.0.0.1:4318".parse().unwrap();
+        let found = resolve_within(&slot, "a:1", Duration::from_millis(50), move || {
+            let _ = stalled.recv();
+            Some(vec![address])
+        });
+        assert!(found.is_none());
+        assert!(began.elapsed() < Duration::from_secs(2));
+        // The next export takes over the same lookup and starts no other one.
+        let again = || -> Addresses { panic!("a second lookup was started") };
+        assert!(resolve_within(&slot, "a:1", Duration::from_millis(50), again).is_none());
+        drop(release);
+        let found = resolve_within(&slot, "a:1", Duration::from_secs(5), again);
+        assert_eq!(found, Some(vec![address]));
+        // It has answered, so the export after that looks the name up again.
+        let fresh = resolve_within(&slot, "a:1", Duration::from_secs(5), || Some(Vec::new()));
+        assert_eq!(fresh, Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_complete_response_that_fills_the_buffer_is_not_truncated() {
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: ";
+        let length = RESPONSE_CAP as usize - head.len() - "8000\r\n\r\n".len();
+        let full = format!("{head}{length}\r\n\r\n{}", " ".repeat(length));
+        assert_eq!(full.len(), RESPONSE_CAP as usize);
+        assert!(!is_truncated(full.as_bytes()));
+        let longer = full.replace(&length.to_string(), "9000");
+        assert_eq!(longer.len(), RESPONSE_CAP as usize);
+        assert!(is_truncated(longer.as_bytes()));
+    }
 
     #[test]
     fn json_names_both_cpu_seconds_and_the_lpar() {
@@ -303,9 +517,29 @@ mod tests {
     }
 
     #[test]
+    fn a_response_is_complete_by_its_own_framing() {
+        let sized = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd";
+        assert!(response_complete(sized));
+        assert!(!response_complete(&sized[..sized.len() - 1]));
+        assert!(!response_complete(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
+        ));
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+        assert!(response_complete(chunked));
+        assert!(!response_complete(&chunked[..chunked.len() - 6]));
+        let huge = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n";
+        assert!(!response_complete(huge));
+        assert!(!response_complete(b"HTTP/1.1 200 OK\r\n\r\nabc"));
+    }
+
+    #[test]
     fn partial_success_reports_rejected_points_and_does_not_invent_zero() {
         let body = "HTTP/1.1 200 OK\r\nContent-Length: 48\r\n\r\n{\"partialSuccess\":{\"rejectedDataPoints\":3}}";
         assert_eq!(rejected_data_points(body, false).unwrap(), 3);
+        let quoted = "HTTP/1.1 200 OK\r\n\r\n{\"partialSuccess\":{\"rejectedDataPoints\":\"12\"}}";
+        assert_eq!(rejected_data_points(quoted, false).unwrap(), 12);
+        let cut = "HTTP/1.1 200 OK\r\n\r\n{\"partialSuccess\":{\"rejectedDataPoints\":\"12";
+        assert!(rejected_data_points(cut, true).is_err());
         let zero = "HTTP/1.1 200 OK\r\n\r\n{\"partialSuccess\":{\"rejectedDataPoints\":0}}";
         assert_eq!(rejected_data_points(zero, false).unwrap(), 0);
         let empty = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";

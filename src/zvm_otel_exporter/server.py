@@ -15,6 +15,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
+from zvm_otel_exporter.batch import ExporterStats
 from zvm_otel_exporter.otel import SnapshotStore
 from zvm_otel_exporter.prometheus import CONTENT_TYPE, render_prometheus
 
@@ -24,8 +25,10 @@ class ExporterHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def serve(listen: str, port: int, store: SnapshotStore) -> ExporterHTTPServer:
-    handler = _handler_class(store)
+def serve(
+    listen: str, port: int, store: SnapshotStore, stats: ExporterStats | None = None
+) -> ExporterHTTPServer:
+    handler = _handler_class(store, stats if stats is not None else ExporterStats())
     httpd = ExporterHTTPServer((listen, port), handler)
     thread = threading.Thread(target=httpd.serve_forever, name="http", daemon=True)
     thread.start()
@@ -33,15 +36,18 @@ def serve(listen: str, port: int, store: SnapshotStore) -> ExporterHTTPServer:
     return httpd
 
 
-def _handler_class(store: SnapshotStore) -> type[BaseHTTPRequestHandler]:
+def _handler_class(store: SnapshotStore, stats: ExporterStats) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def do_GET(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
             if path == "/metrics":
-                body = render_prometheus(store.get())
+                body = render_prometheus(store.get(), stats)
                 self._send(200, body, CONTENT_TYPE)
+                return
+            if path == "/healthz":
+                self._send(200, b"ok\n", "text/plain; charset=utf-8")
                 return
             if path == "/health":
                 snapshot = store.get()
@@ -53,7 +59,7 @@ def _handler_class(store: SnapshotStore) -> type[BaseHTTPRequestHandler]:
                 self._send(200, json.dumps(payload).encode("utf-8"), "application/json")
                 return
             if path == "/":
-                body = b"zvm-otel-exporter\nmetrics: /metrics\nhealth: /health\n"
+                body = b"zvm-otel-exporter\nmetrics: /metrics\nhealth: /health\nhealthz: /healthz\n"
                 self._send(200, body, "text/plain; charset=utf-8")
                 return
             self._send(404, b"not found\n", "text/plain; charset=utf-8")
