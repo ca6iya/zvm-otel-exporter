@@ -187,7 +187,7 @@ def _overlaps_later_frames(data: bytes, start: int, end: int) -> bool:
     that runs past an end where the next intact frame starts.
     """
 
-    if _known_frame_end(data, end) is not None:
+    if _known_frame_end(data, end) is not None or _unknown_frame_at(data, end):
         return False
     for first in range(start + 1, end):
         at: int | None = first
@@ -212,6 +212,17 @@ def _known_frame_end(data: bytes, at: int) -> int | None:
     if (frame[4], frame[5]) == (DOMAIN_USER, 2) and _userid(frame, 8) is None:
         return None
     return end if _checksum_ok(frame) else None
+
+
+def _unknown_frame_at(data: bytes, at: int) -> bool:
+    """Whether an intact frame of an unknown record type starts at at."""
+
+    length = int.from_bytes(data[at : at + 2], "big")
+    frame = data[at : at + length]
+    if not MIN_V2 <= length <= MAX_FRAME or len(frame) < length:
+        return False
+    unknown = (frame[4], frame[5]) not in V2_LENGTHS
+    return frame[2] == MAGIC and frame[3] == 2 and unknown and _checksum_ok(frame)
 
 
 def _checksum_ok(frame: bytes) -> bool:

@@ -419,7 +419,7 @@ fn hides_a_frame(bytes: &[u8], start: usize, end: usize) -> bool {
 /// end. A frame that ends inside is payload that only looks like one, and so is
 /// one that runs past an `end` where the next intact frame starts.
 fn overlaps_later_frames(bytes: &[u8], start: usize, end: usize) -> bool {
-    if known_frame_end(bytes, end).is_some() {
+    if known_frame_end(bytes, end).is_some() || unknown_frame_at(bytes, end) {
         return false;
     }
     (start + 1..end).any(|mut at| {
@@ -451,6 +451,18 @@ fn known_frame_end(bytes: &[u8], at: usize) -> Option<usize> {
         _ => false,
     };
     known.then_some(end)
+}
+
+/// Whether an intact frame of a record type this agent does not know starts at `at`.
+fn unknown_frame_at(bytes: &[u8], at: usize) -> bool {
+    let length = u16_at(bytes, at).unwrap_or(0) as usize;
+    (MIN_V2..=MAX_FRAME).contains(&length)
+        && bytes.get(at..at + length).is_some_and(|frame| {
+            frame[2] == MAGIC
+                && frame[3] == VERSION2
+                && matches!(decode_v2(frame), V2::Unknown)
+                && checksum_ok(frame)
+        })
 }
 
 fn note_junk(counter: &mut u64, in_junk: &mut bool) {
