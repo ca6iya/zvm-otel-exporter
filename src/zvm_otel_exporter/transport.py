@@ -11,6 +11,8 @@ the gRPC stub, and limits each request to the time the queue has left.
 
 from __future__ import annotations
 
+import socket
+import threading
 import time
 from typing import Any
 
@@ -105,7 +107,10 @@ def recording_session(recorder: OutcomeRecorder):
             kwargs.setdefault("verify", self.verify)
             kwargs.setdefault("cert", self.cert)
             kwargs["allow_redirects"] = False
+            kwargs["stream"] = True
+            deadline = time.monotonic() + kwargs["timeout"]
             response = selected.request(method, url, **kwargs)
+            _read_body(response, deadline)
             status = response.status_code
             recorder.http(status, response.content)
             if 300 <= status < 400:
@@ -120,6 +125,48 @@ def recording_session(recorder: OutcomeRecorder):
     session = RecordingSession()
     session.headers.clear()  # the selected session has its own defaults
     return session
+
+
+def _read_body(response: Any, deadline: float) -> None:
+    """Read the whole body, but not past the deadline.
+
+    The socket timeout limits each read only, so a collector that sends a few
+    bytes at a time could hold the export for as long as it likes. At the
+    deadline the connection is shut down, which also ends a read that waits.
+    """
+
+    import requests
+
+    # Neither requests nor urllib3 gives access to the socket of a response.
+    connection: Any = response.raw
+    for name in ("_fp", "fp", "raw", "_sock"):
+        connection = getattr(connection, name, None)
+    late = threading.Event()
+
+    def cut() -> None:
+        late.set()
+        try:
+            # Not SSLSocket.shutdown, which would change the TLS state mid-read.
+            socket.socket.shutdown(connection, socket.SHUT_RDWR)
+        except OSError:
+            pass  # already closed
+
+    timer = None
+    if isinstance(connection, socket.socket):
+        timer = threading.Timer(max(0.0, deadline - time.monotonic()), cut)
+        timer.daemon = True
+        timer.start()
+    try:
+        _ = response.content  # requests keeps it for later readers
+    except requests.RequestException:
+        if not late.is_set():
+            raise
+    finally:
+        if timer is not None:
+            timer.cancel()
+    if late.is_set():
+        response.close()
+        raise requests.Timeout("OTLP export timed out")
 
 
 def record_grpc(exporter: Any, recorder: OutcomeRecorder) -> None:
