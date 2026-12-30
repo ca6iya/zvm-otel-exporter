@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import socket
 import subprocess
 import sys
 import threading
@@ -29,6 +30,7 @@ from zvm_otel_exporter.batch import ExporterStats, QueuedMetricExporter, RetryQu
 from zvm_otel_exporter.config import Config, OtlpConfig
 from zvm_otel_exporter.models import Sample, Snapshot
 from zvm_otel_exporter.otel import OtelRuntime, SnapshotStore, start_otel
+from zvm_otel_exporter.transport import OutcomeRecorder, recording_session
 
 HTTP_STATUS = {"ok": 200, "partial": 200, "refuse": 400, "busy": 503, "redirect": 307}
 CHECK = Path(__file__).parents[1] / ".github/scripts/check-local-identifiers.py"
@@ -142,6 +144,43 @@ def test_a_redirect_is_refused_and_not_followed(caplog) -> None:
     assert left == ["ok"]
     assert (stats.samples_dropped, stats.samples_exported, stats.buffer_depth) == (3, 0, 0)
     assert "OTLP export refused (HTTP 307); dropped 3 samples" in caplog.text
+
+
+@pytest.mark.parametrize("framing", ["Content-Length: 1000", "Connection: close"])
+def test_a_slow_response_body_does_not_outlast_the_deadline(framing: str) -> None:
+    listener = socket.create_server(("127.0.0.1", 0))
+    stop = threading.Event()
+
+    def trickle() -> None:
+        client, _ = listener.accept()
+        with client:
+            client.recv(65536)
+            client.sendall(f"HTTP/1.1 200 OK\r\n{framing}\r\n\r\n".encode())
+            try:
+                while not stop.wait(0.05):
+                    client.sendall(b"x")
+            except OSError:
+                return
+
+    threading.Thread(target=trickle, daemon=True).start()
+    recorder = OutcomeRecorder()
+    session = recording_session(recorder)
+    recorder.begin(0.5)
+    ended: list[BaseException] = []
+
+    def send() -> None:
+        try:
+            session.post(f"http://127.0.0.1:{listener.getsockname()[1]}/v1/metrics", data=b"")
+        except requests.RequestException as exc:
+            ended.append(exc)
+
+    worker = threading.Thread(target=send, daemon=True)
+    worker.start()
+    worker.join(3)
+    stop.set()
+    listener.close()
+    session.close()
+    assert [type(exc) for exc in ended] == [requests.Timeout]
 
 
 @pytest.mark.parametrize("protocol", ["http", "grpc"])
