@@ -10,6 +10,7 @@ CPU seconds from different sources keep different names:
 | --- | --- | --- |
 | `zvm.linux.cpu.time` | `/proc/stat` | Time this Linux charged, including `cpu.state=steal` |
 | `zvm.linux.hypfs.guest.cpu.time` | hypfs `diag_2fc` `used_cpu` | Hypervisor CPU time for a guest this virtual machine may query |
+| `zvm.linux.runtime.cpu.time` | `/proc/PID/stat` | Current sum for the running processes of one `runtime`; a gauge, not a counter |
 | `zvm.monitor.guest.cpu.time` | `--monitor-file` or `--monitor-frames` | Cumulative microseconds from a fixture or a synthetic version 1 frame, not from CP Monitor |
 | `zvm.monitor.system.cpu.count` | `--monitor-frames` system domain | Logical CPU count |
 | `zvm.monitor.system.cpu.utilization` | `--monitor-frames` system domain | Utilization ratio |
@@ -71,7 +72,7 @@ OTLP batches are kept in a bounded queue (`--queue-size`, default 8). A full que
 
 `--health-addr HOST:PORT` serves `GET /healthz` (`ok`). `--metrics` also serves `GET /metrics` as OpenMetrics, with `zvm_exporter_scrape_duration_seconds`, `zvm_exporter_samples_exported_total`, `zvm_exporter_samples_dropped_total`, and `zvm_exporter_buffer_depth`. The listener is off unless `--health-addr` is set. `--validate-config` checks the file, the endpoint, the CA bundle, and that every header variable is set and every token file is readable, then exits. Run it with the environment of the service. `--dump-schema` prints the JSON metric catalog. `--max-series` defaults to 4096.
 
-The same collect pass classifies processes on this guest. `runtime=java` is a JVM that is not Tomcat or WebLogic. `runtime=tomcat` matches Catalina. `runtime=weblogic` matches `weblogic.Server`. `runtime=http` matches `httpd`, `nginx`, or `apache2`. Each runtime exports whether it is up, the process count, the current CPU seconds of those processes, resident memory from `VmRSS`, and thread count. CPU seconds are a gauge and drop when a process exits. The command line is used only to classify and is not a label. A process the agent cannot read is skipped. `--light` skips that scan. CPU, memory, disk, network, sysinfo, hypfs, and the monitor fixture still export. Heap size, sessions, and HTTP request rates are not available from `/proc`.
+The same collect pass classifies processes on this guest. `runtime=java` is a JVM that is not Tomcat or WebLogic. `runtime=tomcat` matches Catalina. `runtime=weblogic` matches `weblogic.Server`. `runtime=http` matches `httpd`, `nginx`, or `apache2`. Each runtime exports whether it is up, the process count, the current CPU seconds of those processes, resident memory from `VmRSS`, and thread count. CPU seconds are a gauge and drop when a process exits. The command line is used only to classify and is not a label. A process the agent cannot read is skipped, and so is a zombie. If the process list itself cannot be read, the agent reports that and exports no runtime series in that snapshot. `--light` skips that scan. CPU, memory, disk, network, sysinfo, hypfs, and the monitor fixture still export. Heap size, sessions, and HTTP request rates are not available from `/proc`.
 
 ## Tests
 

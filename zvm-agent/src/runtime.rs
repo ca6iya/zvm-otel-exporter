@@ -15,7 +15,8 @@ use std::path::Path;
 use crate::error::{Error, Result};
 use crate::procfs::USER_HZ;
 
-const CMDLINE_CAP: usize = 4096;
+/// A WebLogic class path can fill many kibibytes before the main class.
+const CMDLINE_CAP: usize = 256 * 1024;
 
 const RUNTIMES: [&str; 4] = ["java", "tomcat", "weblogic", "http"];
 
@@ -104,14 +105,17 @@ pub fn scan(proc_root: &Path) -> Result<Vec<RuntimeTotals>> {
         .collect())
 }
 
-fn is_jvm(comm: &str, cmdline: &str) -> bool {
-    comm == "java" || cmdline.contains("/bin/java") || cmdline.starts_with("java ")
+/// The program itself has to be `java`. A shell or `sudo` that only names a JVM
+/// in its arguments would count the same runtime twice.
+fn is_jvm(comm: &str, program: &str) -> bool {
+    comm == "java" || program.rsplit('/').next() == Some("java")
 }
 
 fn classify(comm: &str, cmdline: &str) -> Option<Runtime> {
     let comm = comm.trim();
-    let lower = cmdline.to_ascii_lowercase();
-    if is_jvm(comm, &lower) {
+    let program = cmdline.split('\0').next().unwrap_or("");
+    if is_jvm(comm, program) {
+        let lower = cmdline.to_ascii_lowercase();
         if lower.contains("weblogic.server") {
             return Some(Runtime::Weblogic);
         }
@@ -145,11 +149,6 @@ fn read_cmdline(dir: &Path) -> String {
     if std::io::Read::read_to_end(&mut reader, &mut bytes).is_err() {
         return String::new();
     }
-    for byte in &mut bytes {
-        if *byte == 0 {
-            *byte = b' ';
-        }
-    }
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
@@ -157,6 +156,10 @@ fn read_stat(dir: &Path) -> Option<(u64, u64)> {
     let text = fs::read_to_string(dir.join("stat")).ok()?;
     let end = text.rfind(')')?;
     let fields: Vec<&str> = text[end + 1..].split_whitespace().collect();
+    // A dead process stays listed until its parent collects it.
+    if matches!(*fields.first()?, "Z" | "X") {
+        return None;
+    }
     let utime: u64 = fields.get(11)?.parse().ok()?;
     let stime: u64 = fields.get(12)?.parse().ok()?;
     let threads: u64 = fields
@@ -246,6 +249,46 @@ mod tests {
         );
         let rendered = format!("{totals:?}");
         assert!(!rendered.contains("secret"));
+    }
+
+    fn processes(totals: &[RuntimeTotals], runtime: &str) -> u64 {
+        totals
+            .iter()
+            .find(|row| row.runtime == runtime)
+            .unwrap()
+            .processes
+    }
+
+    #[test]
+    fn a_long_class_path_does_not_hide_the_main_class() {
+        let root = std::env::temp_dir().join(format!("zvm-agent-longcp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let class_path = "/opt/oracle/lib/example.jar:".repeat(1000);
+        let cmdline = format!("java -cp {class_path} weblogic.Server");
+        write_proc(&root, 20, "java", &cmdline, 1, 1);
+        let totals = scan(&root).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(processes(&totals, "weblogic"), 1);
+        assert_eq!(processes(&totals, "java"), 0);
+    }
+
+    #[test]
+    fn a_wrapper_or_a_dead_process_is_not_a_running_jvm() {
+        let root = std::env::temp_dir().join(format!("zvm-agent-wrapper-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let command = "/usr/lib/jvm/bin/java -jar /opt/app.jar";
+        write_proc(&root, 30, "sudo", &format!("sudo -u app {command}"), 1, 1);
+        write_proc(&root, 31, "launcher", command, 1, 1);
+        write_proc(&root, 32, "nginx", "", 1, 1);
+        fs::write(
+            root.join("32/stat"),
+            "32 (nginx) Z 1 1 1 0 -1 0 0 0 0 0 5 0 0 0 20 0 1 0 0 0 0\n",
+        )
+        .unwrap();
+        let totals = scan(&root).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(processes(&totals, "java"), 1);
+        assert_eq!(processes(&totals, "http"), 0);
     }
 
     fn write_proc(root: &Path, pid: u32, comm: &str, cmdline: &str, cpu_ticks: u64, rss_kb: u64) {

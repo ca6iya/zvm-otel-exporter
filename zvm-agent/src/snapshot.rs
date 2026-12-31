@@ -252,7 +252,13 @@ pub fn collect(paths: &Paths) -> Result<Snapshot> {
     }
 
     if paths.runtimes {
-        for row in runtime::scan(&paths.proc_root)? {
+        // No series is better than a zero that was not measured, and the guest
+        // files are still worth exporting.
+        let rows = runtime::scan(&paths.proc_root).unwrap_or_else(|err| {
+            eprintln!("zvm-agent: {err}; no runtime series in this snapshot");
+            Vec::new()
+        });
+        for row in rows {
             let attr = vec![("runtime".to_string(), row.runtime.to_string())];
             points.push(Point {
                 name: RUNTIME_UP,
@@ -1162,6 +1168,43 @@ mod tests {
             .iter()
             .any(|point| point.name == RUNTIME_UP && point.value == 1.0));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_process_list_keeps_the_guest_file_metrics() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("zvm-agent-nolist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let proc_root = root.join("proc");
+        fs::create_dir_all(proc_root.join("net")).unwrap();
+        fs::write(proc_root.join("stat"), "cpu0 100 0 0 0 0 0 0 0 0 0\n").unwrap();
+        fs::write(
+            proc_root.join("meminfo"),
+            "MemTotal: 1024 kB\nMemAvailable: 512 kB\n",
+        )
+        .unwrap();
+        fs::write(proc_root.join("diskstats"), "").unwrap();
+        fs::write(proc_root.join("net/dev"), "").unwrap();
+        // Files can still be opened by name, but the directory cannot be listed.
+        fs::set_permissions(&proc_root, fs::Permissions::from_mode(0o311)).unwrap();
+        let root_user = fs::read_dir(&proc_root).is_ok();
+        let snapshot = collect(&Paths {
+            sysinfo: root.join("missing"),
+            proc_root: proc_root.clone(),
+            hypfs: root.join("missing-hypfs"),
+            ..Paths::default()
+        });
+        fs::set_permissions(&proc_root, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        if root_user {
+            return;
+        }
+        let points = snapshot.unwrap().points;
+        assert!(points.iter().any(|point| point.name == LINUX_CPU_TIME));
+        assert!(points
+            .iter()
+            .all(|point| !point.name.starts_with("zvm.linux.runtime.")));
     }
 
     #[test]
