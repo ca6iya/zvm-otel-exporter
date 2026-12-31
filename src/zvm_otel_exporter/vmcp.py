@@ -110,6 +110,7 @@ class _CommandState:
 
     next_run: float = 0.0
     last_run: float = 0.0
+    duration: float = 0.0
     failures: int = 0
     ok: bool = False
 
@@ -174,7 +175,6 @@ class VmcpSource:
         self._clock = clock or time.monotonic
         self._lock = threading.Lock()
         self._states = {name: _CommandState() for name, _args in _COMMANDS}
-        self._duration = 0.0
         self._page: AllocStats | None = None
         self._spool: AllocStats | None = None
         self._load: LoadStats | None = None
@@ -215,31 +215,29 @@ class VmcpSource:
         on its own (``interval * 2**failures``, capped), and its samples are
         dropped until it succeeds again. The other commands keep their
         interval, so a missing class D privilege does not slow ``INDICATE
-        LOAD``.
+        LOAD``. Each wait starts when that command ends, so a slow command does
+        not shorten the interval of the next one.
         """
 
-        started = self._clock()
-        ran = False
         for name, args in _COMMANDS:
             state = self._states[name]
             if now < state.next_run:
                 continue
-            ran = True
+            started = self._clock()
             ok = self._run_command(name, args)
             state.last_run = self._clock()
+            state.duration = max(0.0, state.last_run - started)
             if ok:
                 state.failures = 0
                 state.ok = True
-                state.next_run = now + self._config.interval
+                state.next_run = state.last_run + self._config.interval
             else:
                 state.failures += 1
                 state.ok = False
                 # Any interval is past the cap long before 10 doublings, and an
                 # unlimited power is too large for a float after 1023 failures.
                 delay = min(self._config.interval * 2 ** min(state.failures, 10), _BACKOFF_CAP)
-                state.next_run = now + max(delay, self._config.interval)
-        if ran:
-            self._duration = max(0.0, self._clock() - started)
+                state.next_run = state.last_run + max(delay, self._config.interval)
 
     def _run_command(self, name: str, args: tuple[str, ...]) -> bool:
         """Run one command and store its parsed result, or None on failure."""
@@ -274,6 +272,10 @@ class VmcpSource:
     @property
     def _failures(self) -> int:
         return max(state.failures for state in self._states.values())
+
+    @property
+    def _duration(self) -> float:
+        return sum(state.duration for state in self._states.values())
 
     @property
     def _last_run(self) -> float:

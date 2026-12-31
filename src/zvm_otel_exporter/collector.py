@@ -5,7 +5,7 @@
 
 A connection or authentication failure marks Feilong down for the rest of that
 scrape, so a dead host does not wait out a timeout on every route. The last
-successful z/VM series are kept and ``zvm.exporter.scrape.stale`` is set, and
+successful Feilong series are kept and ``zvm.exporter.scrape.stale`` is set, and
 the HTTP server keeps answering.
 """
 
@@ -96,6 +96,9 @@ class Collector:
                 self.api_errors += 1
             fresh, host_ok = [], False
             self.power_complete = False
+        # A failed vmcp command's series are dropped, so only the rest is kept
+        # for a later scrape that fails.
+        keep = list(fresh)
         vmcp_ok = False
         if self.vmcp is not None:
             host = self.host_name or self.config.vmcp.host_name or "local"
@@ -105,6 +108,7 @@ class Collector:
         info = identity_sample(self.identity.observe(discovered_from_samples(fresh)))
         if info is not None:
             fresh.append(info)
+            keep.append(info)
         if not self.config.feilong.enabled:
             up = vmcp_ok
         elif self.config.collectors.host:
@@ -112,7 +116,7 @@ class Collector:
         else:
             up = not self._down
         if up:
-            self.last_good = tuple(fresh)
+            self.last_good = tuple(keep)
             self.last_success = wall
             zvm_samples = list(fresh)
             stale = False

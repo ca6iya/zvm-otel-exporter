@@ -183,6 +183,64 @@ def test_a_command_may_fail_for_weeks() -> None:
     assert sample_values(reading, "zvm.vmcp.consecutive_failures") == [1100]
 
 
+class SlowRunner(FakeRunner):
+    """Commands in ``slow`` take 10 seconds and time out; the others take none."""
+
+    def __init__(self, clock: Clock, slow: set[str]) -> None:
+        super().__init__(_outputs(), fail=slow)
+        self.clock = clock
+        self.started: dict[str, list[float]] = {}
+
+    def run(self, args: tuple[str, ...], timeout: float) -> CommandResult:
+        self.started.setdefault(args[-1], []).append(self.clock.now)
+        if args[-1] in self.fail:
+            self.clock.now += 10
+        return super().run(args, timeout)
+
+
+def test_slow_commands_do_not_shorten_the_interval_of_the_next_one() -> None:
+    clock = Clock()
+    runner = SlowRunner(clock, {"PAGE", "SPOOL"})
+    source = _source(runner, clock)
+    for _ in range(60):
+        source.collect("OPNSTK2")
+        clock.now += 10
+    for key, wait in (("PAGE", 120), ("LOAD", 60)):
+        starts = runner.started[key]
+        assert len(starts) > 2
+        assert min(b - a for a, b in zip(starts, starts[1:], strict=False)) >= wait
+
+
+def test_command_duration_keeps_a_slow_run_until_the_next_one() -> None:
+    clock = Clock()
+    source = _source(SlowRunner(clock, {"PAGE", "SPOOL"}), clock)
+    for _ in range(20):
+        reading = source.collect("OPNSTK2")
+        assert sample_values(reading, "zvm.vmcp.command_duration") == [20]
+        clock.now += 60
+
+
+def test_collector_does_not_serve_old_values_of_a_failed_command() -> None:
+    clock = Clock()
+    runner = FakeRunner(_outputs())
+    config = make_config("http://127.0.0.1:9")
+    config.feilong.enabled = False
+    config.vmcp.enabled = True
+    client = FeilongClient(config.feilong, [])
+    collector = Collector(client, config, vmcp=VmcpSource(config.vmcp, runner=runner, clock=clock))
+    try:
+        assert sample_values(collector.collect(), "zvm.paging.used") == [14812]
+        runner.fail = {"PAGE"}
+        clock.now += 60
+        failed = collector.collect()
+    finally:
+        client.close()
+    assert sample_values(failed, "zvm.paging.used") == []
+    assert sample_values(failed, "zvm.system.cpu.utilization") == [0.61]
+    assert sample_values(failed, "zvm.vmcp.up") == [0]
+    assert sample_values(failed, "zvm.exporter.scrape.stale") == [0]
+
+
 def test_command_recovers_and_its_series_return() -> None:
     clock = Clock()
     runner = FakeRunner(_outputs(), fail={"SPOOL"})

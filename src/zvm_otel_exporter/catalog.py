@@ -504,7 +504,7 @@ CATALOG: dict[str, MetricDef] = {
         ),
         _g(
             "zvm.vmcp.command_duration",
-            "Seconds spent in the last run of the due vmcp commands, including timeouts.",
+            "Seconds the last runs of the three vmcp commands took together, including timeouts.",
             "s",
             _HOST,
         ),

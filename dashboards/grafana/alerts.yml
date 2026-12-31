@@ -67,7 +67,7 @@ groups:
           severity: warning
         annotations:
           summary: vmcp commands are slow
-          description: The last run of the due commands took more than 10 seconds. That is close to the timeout budget and adds load. Check that vmcp is not hanging.
+          description: The last runs of the three commands took more than 10 seconds together. That is close to the timeout budget and adds load. Check that vmcp is not hanging.
   - name: zvm.capacity
     rules:
       - alert: ZvmCpuHigh
