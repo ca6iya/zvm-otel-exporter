@@ -170,6 +170,19 @@ def test_failing_command_does_not_delay_the_others() -> None:
     assert _calls_of(runner, "PAGE") == 5
 
 
+def test_a_command_may_fail_for_weeks() -> None:
+    # A loaded interval is a float, and 2 ** 1024 does not fit in one.
+    clock = Clock()
+    runner = FakeRunner(_outputs(), fail={"PAGE", "SPOOL"})
+    source = _source(runner, clock, interval=60.0)
+    for _ in range(1100):
+        reading = source.collect("OPNSTK2")
+        clock.now += 900
+    assert _calls_of(runner, "PAGE") == 1100
+    assert sample_values(reading, "zvm.system.cpu.utilization") == [0.61]
+    assert sample_values(reading, "zvm.vmcp.consecutive_failures") == [1100]
+
+
 def test_command_recovers_and_its_series_return() -> None:
     clock = Clock()
     runner = FakeRunner(_outputs(), fail={"SPOOL"})

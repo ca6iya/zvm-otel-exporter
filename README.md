@@ -351,7 +351,7 @@ These series are the parity path for the 2017 paging, spool, and system CPU metr
 | `zvm.system.cpu.utilization` | gauge | `INDICATE LOAD` `AVGPROC` | System CPU utilization from 0 to 1. Parity with `zvm_system_cpu_in_use`. |
 | `zvm.system.cpu.count` | gauge | the count after `AVGPROC` | Processors `INDICATE LOAD` reports. This is not Feilong's `zvm.host.cpu.count`. |
 | `zvm.vmcp.up` | gauge | local | 1 when the last run of each of the three commands succeeded and its response parsed. |
-| `zvm.vmcp.cache_age` | gauge | local | Age in seconds of the oldest command result. Prometheus and OTLP compute it at read time from a monotonic timestamp, so it climbs between refreshes and resets when the next pass runs. A scrape does not run CP. |
+| `zvm.vmcp.cache_age` | gauge | local | Age in seconds of the oldest command result. Prometheus and OTLP compute it at read time from a monotonic timestamp, so it climbs between refreshes and drops when that command runs again. A scrape does not run CP. |
 | `zvm.vmcp.command_duration` | gauge | local | Seconds spent in the last run of the commands that were due. |
 | `zvm.vmcp.consecutive_failures` | gauge | local | Longest current failure streak among the three commands. That command's next attempt waits longer as this grows. |
 

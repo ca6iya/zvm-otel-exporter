@@ -234,7 +234,9 @@ class VmcpSource:
             else:
                 state.failures += 1
                 state.ok = False
-                delay = min(self._config.interval * (2**state.failures), _BACKOFF_CAP)
+                # Any interval is past the cap long before 10 doublings, and an
+                # unlimited power is too large for a float after 1023 failures.
+                delay = min(self._config.interval * 2 ** min(state.failures, 10), _BACKOFF_CAP)
                 state.next_run = now + max(delay, self._config.interval)
         if ran:
             self._duration = max(0.0, self._clock() - started)
