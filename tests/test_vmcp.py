@@ -641,3 +641,27 @@ def test_vmcp_totals_replace_stale_feilong_totals(mock_feilong) -> None:
     assert sample_values(down, "zvm.paging.used") == [14812]
     assert len(sample_values(down, "zvm.paging.utilization")) == 1
     assert sample_values(down, "zvm.spool.used") == [host["spool_used"]]
+
+
+def test_no_stale_utilization_beside_fresh_zero_totals(mock_feilong) -> None:
+    config = make_config(mock_feilong.url)
+    config.vmcp.enabled = True
+    clock = Clock()
+    runner = FakeRunner(_outputs())
+    source = VmcpSource(config.vmcp, runner=runner, clock=clock)
+    client = FeilongClient(config.feilong, config.secrets())
+    try:
+        collector = Collector(client, config, vmcp=source)
+        assert len(sample_values(collector.collect(), "zvm.paging.utilization")) == 1
+        client.close()
+        collector.client = FeilongClient(make_config("http://127.0.0.1:9").feilong, [])
+        runner.outputs["PAGE"] = "SUMMARY 0 0 0%\n"
+        clock.now += 60
+        down = collector.collect()
+    finally:
+        client.close()
+        collector.client.close()
+    assert sample_values(down, "zvm.paging.allocated") == [0]
+    assert sample_values(down, "zvm.paging.used") == [0]
+    assert sample_values(down, "zvm.paging.utilization") == []
+    assert len(sample_values(down, "zvm.spool.utilization")) == 1
