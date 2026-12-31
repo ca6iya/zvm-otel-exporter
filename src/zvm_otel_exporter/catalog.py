@@ -432,14 +432,14 @@ CATALOG: dict[str, MetricDef] = {
         ),
         _g(
             "zvm.paging.allocated",
-            "Paging pages allocated on the z/VM system (QUERY ALLOC PAGE). "
+            "Paging pages allocated on the z/VM system (QUERY ALLOC PAGE, from Feilong host info or local vmcp). "
             "Parity with the 2017 zvm_page_allocated_total series.",
             "{page}",
             _HOST,
         ),
         _g(
             "zvm.paging.used",
-            "Paging pages in use (QUERY ALLOC PAGE). "
+            "Paging pages in use (QUERY ALLOC PAGE, from Feilong host info or local vmcp). "
             "Parity with the 2017 zvm_page_used_total series.",
             "{page}",
             _HOST,
@@ -458,14 +458,14 @@ CATALOG: dict[str, MetricDef] = {
         ),
         _g(
             "zvm.spool.allocated",
-            "Spool pages allocated on the z/VM system (QUERY ALLOC SPOOL). "
+            "Spool pages allocated on the z/VM system (QUERY ALLOC SPOOL, from Feilong host info or local vmcp). "
             "Parity with the 2017 zvm_spool_allocated_total series.",
             "{page}",
             _HOST,
         ),
         _g(
             "zvm.spool.used",
-            "Spool pages in use (QUERY ALLOC SPOOL). "
+            "Spool pages in use (QUERY ALLOC SPOOL, from Feilong host info or local vmcp). "
             "Parity with the 2017 zvm_spool_used_total series.",
             "{page}",
             _HOST,

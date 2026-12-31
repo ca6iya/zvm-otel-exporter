@@ -103,7 +103,7 @@ class Collector:
         if self.vmcp is not None:
             host = self.host_name or self.config.vmcp.host_name or "local"
             reading = self.vmcp.collect(host)
-            fresh.extend(reading.samples)
+            fresh.extend(_without_alloc_in(fresh, reading.samples))
             vmcp_ok = reading.ok
         info = identity_sample(self.identity.observe(discovered_from_samples(fresh)))
         if info is not None:
@@ -122,7 +122,11 @@ class Collector:
             stale = False
         else:
             fresh_names = {sample.name for sample in fresh}
-            carried = [sample for sample in self.last_good if sample.name not in fresh_names]
+            carried = [
+                sample
+                for sample in _without_alloc_in(fresh, self.last_good)
+                if sample.name not in fresh_names
+            ]
             zvm_samples = [*carried, *fresh]
             stale = bool(carried)
         duration = time.perf_counter() - started
@@ -402,6 +406,31 @@ class Collector:
             )
             return ordered[:limit]
         return ordered
+
+
+_ALLOC_PREFIXES = ("zvm.paging", "zvm.spool")
+_ALLOC_SUFFIXES = (".allocated", ".used", ".utilization")
+
+
+def _without_alloc_in(fresh: list[Sample], samples: tuple[Sample, ...]) -> list[Sample]:
+    """Drop paging or spool totals from ``samples`` when ``fresh`` already has them.
+
+    Allocated, used, and utilization are dropped as one group, so they always
+    come from the same source: Feilong before vmcp, and vmcp before totals
+    carried over from Feilong. Utilization is absent when nothing is allocated,
+    so its name alone does not show that a source was read. ``zvm.paging.rate``
+    (INDICATE LOAD) always comes from vmcp.
+    """
+
+    found = {
+        prefix
+        for prefix in _ALLOC_PREFIXES
+        if any(sample.name == f"{prefix}.allocated" for sample in fresh)
+    }
+    if not found:
+        return list(samples)
+    dropped = {prefix + suffix for prefix in found for suffix in _ALLOC_SUFFIXES}
+    return [sample for sample in samples if sample.name not in dropped]
 
 
 def _merge_ids(managed: list[str] | None, host_guests: list[str] | None) -> list[str]:
