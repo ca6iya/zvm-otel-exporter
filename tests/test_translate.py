@@ -88,3 +88,45 @@ def test_ssi_text_records() -> None:
     samples = ssi_samples(lines)
     assert [sample.value for sample in samples] == [1.0, 0.0]
     assert samples[1].attributes["zvm.ssi.member"] == "OPNSTK3"
+
+
+def _alloc_host(**fields: object) -> dict[str, object]:
+    return {"hypervisor_hostname": "OPNSTK2", "zvm_host": "OPNSTK2", **fields}
+
+
+def test_host_paging_and_spool_from_feilong() -> None:
+    _host, samples = host_samples(
+        _alloc_host(
+            paging_total=5007000,
+            paging_used=3483256,
+            paging_percent_used=69,
+            spool_total=600840,
+            spool_used=0,
+        )
+    )
+    by_name = {sample.name: sample for sample in samples}
+    assert by_name["zvm.paging.allocated"].value == 5007000
+    assert by_name["zvm.paging.used"].value == 3483256
+    assert by_name["zvm.paging.utilization"].value == 3483256 / 5007000
+    assert by_name["zvm.paging.allocated"].attributes == {"zvm.host.name": "OPNSTK2"}
+    assert by_name["zvm.spool.allocated"].value == 600840
+    assert by_name["zvm.spool.utilization"].value == 0
+
+
+def test_host_without_alloc_fields_has_no_paging_or_spool() -> None:
+    for fields in ({}, {"paging_total": None, "paging_used": None, "spool_total": None}):
+        _host, samples = host_samples(_alloc_host(**fields))
+        names = {sample.name for sample in samples}
+        assert not any(name.startswith(("zvm.paging", "zvm.spool")) for name in names)
+
+
+def test_host_alloc_needs_both_counts_and_skips_bad_values() -> None:
+    _host, samples = host_samples(
+        _alloc_host(paging_total=1000, paging_used=None, spool_total=-1, spool_used=5)
+    )
+    names = {sample.name for sample in samples}
+    assert not any(name.startswith(("zvm.paging", "zvm.spool")) for name in names)
+    _host, samples = host_samples(_alloc_host(paging_total=0, paging_used=0))
+    names = {sample.name for sample in samples}
+    assert {"zvm.paging.allocated", "zvm.paging.used"} <= names
+    assert "zvm.paging.utilization" not in names

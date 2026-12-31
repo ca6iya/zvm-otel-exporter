@@ -16,7 +16,7 @@ The current release line is 0.2.x. State-change events are on main and are the 0
 | CP Monitor via `monreader` | guest files started in `zvm-agent`; monreader still proposed | [#9](https://github.com/ca6iya/zvm-otel-exporter/issues/9) |
 | Right-sizing report | proposed | [#10](https://github.com/ca6iya/zvm-otel-exporter/issues/10) |
 | PyPI, RPM, and Ansible packaging | proposed | [#11](https://github.com/ca6iya/zvm-otel-exporter/issues/11) |
-| OpenTelemetry Collector reference configs | proposed | [#12](https://github.com/ca6iya/zvm-otel-exporter/issues/12) |
+| OpenTelemetry Collector reference configs | templates, not live | [#12](https://github.com/ca6iya/zvm-otel-exporter/issues/12) |
 | Docker Compose demo | demo, fixture only | [#13](https://github.com/ca6iya/zvm-otel-exporter/issues/13) |
 
 The issues use the `enhancement` label. A `roadmap` label could not be created with the token available to this change (the labels API returned 403). A maintainer can add that label later.
@@ -71,11 +71,11 @@ Privileges: class B for `QUERY OVERCOMMIT`. Class D and class G, which the curre
 
 ## 5. CP Monitor via the Linux monreader driver
 
-Status: proposed as a separate optional component. The guest-file half is started in [`zvm-agent/`](zvm-agent/README.md). Monitor input there is a fixture. `/dev/monreader` is not opened. To be validated on a test system.
+Status: proposed as a separate optional component. The guest-file half is started in [`zvm-agent/`](zvm-agent/README.md). Monitor input there is a text fixture or a synthetic frame file for the system, processor, storage, user, and DASD domains. Truncated and unknown records are counted. `/dev/monreader` is not opened. To be validated on a test system.
 
 Rationale: monitor records are what PerfKit and Data Pump already use. A `monreader` reader would let this project offer the same class of data to Prometheus, Grafana, and OpenTelemetry. It complements those products. It does not replace them.
 
-Effort: a separate package or entry point. The scrape exporter stays as it is. Monitor records are a stream, not a poll of three CP commands. `zvm-agent` is that entry point for `/proc`, `/proc/sysinfo`, and hypfs `diag_2fc`. The binary monitor decoder is still the open part of this item.
+Effort: a separate package or entry point. The scrape exporter stays as it is. Monitor records are a stream, not a poll of three CP commands. `zvm-agent` is that entry point for `/proc`, `/proc/sysinfo`, and hypfs `diag_2fc`. The synthetic frame decoder covers those domains. A reader for a live `*MONITOR` DCSS is still the open part of this item.
 
 Risks: this is the heavy option. Domain selection, sample rate, and guest CPU have to be bounded before it can be enabled anywhere. Shipping it inside the default process would break the performance limits in the README.
 
@@ -107,7 +107,7 @@ Privileges: none on z/VM. The publisher needs the package-repository credentials
 
 ## 8. OpenTelemetry Collector reference configs
 
-Status: proposed. To be validated on a test system.
+Status: templates next to [`examples/otel-collector.yaml`](examples/otel-collector.yaml). They have not been run against a live Dynatrace, Grafana, or Splunk tenant.
 
 Rationale: most sites will send OTLP to a collector and then to Dynatrace, Grafana, or Splunk. A commented config for each backend makes that path copyable.
 

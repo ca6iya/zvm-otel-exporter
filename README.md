@@ -16,7 +16,7 @@ This is a successor to [zvm_exporter](https://github.com/zvmexporter/zvm_exporte
 
 It has been tested against a fixture Feilong server. It has not yet been run against a live z/VM system. Treat the unit conversions in the metrics table as a contract to confirm on real hardware.
 
-[`zvm-agent/`](zvm-agent/README.md) is a separate process for the in-guest path. It reads `/proc`, `/proc/sysinfo`, and s390 hypfs, classifies Java, Tomcat, WebLogic, and HTTP server processes, and it can export a monitor fixture. It does not replace the Feilong scrape, and it does not open `/dev/monreader`. `zvm.linux.cpu.time` (Linux `/proc/stat`, including steal) and `zvm.monitor.guest.cpu.time` (the fixture) are different series from `zvm.guest.cpu.time` below.
+[`zvm-agent/`](zvm-agent/README.md) is a separate process for the in-guest path. It reads `/proc`, `/proc/sysinfo`, and s390 hypfs, classifies Java, Tomcat, WebLogic, and HTTP server processes, and can export a monitor fixture or synthetic CP Monitor frames (system, processor, storage, user, and DASD). It does not replace the Feilong scrape, and it does not open `/dev/monreader`. `zvm.linux.cpu.time` (Linux `/proc/stat`, including steal) and `zvm.monitor.guest.cpu.time` (the fixture) are different series from `zvm.guest.cpu.time` below. Frame metrics such as `zvm.monitor.system.cpu.utilization` and `zvm.monitor.paging.rate` are also separate from the vmcp series of the same ideas.
 
 ## System identity
 
@@ -109,8 +109,9 @@ flowchart LR
 One process scrapes on an interval and keeps the latest snapshot in memory. `/metrics` renders that snapshot. A scrape never starts a new Feilong or CP collection of its own. An optional `vmcp` collector, off by default, adds paging, spool, and system CPU from the local Linux on Z guest.
 
 * The Prometheus registry renders that snapshot when something scrapes `/metrics`. The default listen port is 9110, matching the old exporter.
-* When OTLP is enabled, observable instruments read the same snapshot and a periodic reader exports them.
-* If Feilong cannot be reached, the process stays up, `/metrics` and `/health` still answer, `zvm.exporter.up` is 0, and the previous z/VM series stay available with `zvm.exporter.scrape.stale` set to 1.
+* When OTLP is enabled, observable instruments read the same snapshot and a periodic reader exports them. Each export is accepted into a bounded queue (default 8 batches, `otlp.queue_size`). A collector that does not accept a batch stays in the queue and is retried with exponential backoff (`otlp.backoff_initial`, `otlp.backoff_max`). A full queue drops the oldest batch. A batch the collector refuses for good (for example HTTP 400 or 401, or gRPC `INVALID_ARGUMENT`) is logged and dropped, so later batches still go out. `SIGTERM` and `SIGINT` flush the queue within the shutdown budget. Batches still queued when that budget expires are dropped and logged. Every dropped sample is counted on `zvm_exporter_samples_dropped_total`; the log line is the last word at shutdown, because the endpoint is already closed then.
+* `/healthz` is a liveness check on the Prometheus port, so it is served only when Prometheus is enabled. It stays up when Feilong is down. `/metrics` also publishes `zvm_exporter_samples_exported_total`, `zvm_exporter_samples_dropped_total`, and `zvm_exporter_buffer_depth`. Scrape duration is the existing `zvm_exporter_scrape_duration_seconds` series.
+* If Feilong cannot be reached, the process stays up, `/metrics`, `/health`, and `/healthz` still answer when Prometheus is enabled, `zvm.exporter.up` is 0, and the previous z/VM series stay available with `zvm.exporter.scrape.stale` set to 1.
 
 Feilong authentication is the admin-token flow. `POST /token` sends the long-lived token from `/etc/zvmsdk/token.dat` in the `X-Admin-Token` header. Feilong returns a session token in `X-Auth-Token`. The exporter caches that session token and exchanges a new one after a single HTTP 401. Set `auth: none` only when the Feilong server has token checks disabled.
 
@@ -178,7 +179,7 @@ docker compose -f examples/compose/docker-compose.yaml up --build
 * Prometheus: <http://127.0.0.1:9090>
 * Grafana: <http://127.0.0.1:3000> as an anonymous viewer. The image's admin user is unchanged.
 
-The Prometheus job name is `zvm-otel-exporter`, which is what `ZvmExporterProcessDown` matches. Events are enabled. The fixture does not change, so the first scrapes are a baseline and no guest logon or logoff is expected. `vmcp` is off, so paging and spool panels stay empty. Ports listen on `127.0.0.1` only.
+The Prometheus job name is `zvm-otel-exporter`, which is what `ZvmExporterProcessDown` matches. Events are enabled. The fixture does not change, so the first scrapes are a baseline and no guest logon or logoff is expected. `vmcp` is off. Paging and spool panels show the fixture's Feilong host-info totals (the fields from feilong#995). Ports listen on `127.0.0.1` only.
 
 ### systemd
 
@@ -218,6 +219,8 @@ Precedence is the YAML file, then environment variables, then CLI flags. A later
 | OTLP endpoint | `--otlp-endpoint` | `ZVM_EXPORTER_OTLP_ENDPOINT` | required when OTLP is on |
 | OTLP protocol | `--otlp-protocol grpc\|http` | `ZVM_EXPORTER_OTLP_PROTOCOL` | `grpc` |
 | OTLP headers | `--otlp-header Key=Value` | `ZVM_EXPORTER_OTLP_HEADERS` | none |
+| OTLP CA bundle | `--otlp-ca-file` | `ZVM_EXPORTER_OTLP_CA_FILE` | system trust |
+| OTLP timeout | `--otlp-timeout` | `ZVM_EXPORTER_OTLP_TIMEOUT` | 10 seconds, maximum 3600 |
 | OTLP insecure | `--otlp-insecure` | `ZVM_EXPORTER_OTLP_INSECURE` | `false` |
 | Log level | `--log-level` | `ZVM_EXPORTER_LOG_LEVEL` | `INFO` |
 | Feilong collection | `--feilong` / `--no-feilong` | `ZVM_EXPORTER_FEILONG_ENABLED` | `true` |
@@ -228,7 +231,7 @@ Precedence is the YAML file, then environment variables, then CLI flags. A later
 | vmcp timeout | `--vmcp-timeout` | `ZVM_EXPORTER_VMCP_TIMEOUT` | 5 seconds, maximum 10 |
 | vmcp host label | `--vmcp-host-name` | `ZVM_EXPORTER_VMCP_HOST_NAME` | Feilong host name, else `local` |
 
-`ZVM_EXPORTER_OTLP_HEADERS` is either a JSON object or comma-separated `Key=Value` pairs. Use JSON when a value contains a comma. Each collector can be toggled with `ZVM_EXPORTER_COLLECTOR_<NAME>`, for example `ZVM_EXPORTER_COLLECTOR_PCIF=true`.
+`ZVM_EXPORTER_OTLP_HEADERS` is either a JSON object or comma-separated `Key=Value` pairs. Use JSON when a value contains a comma. A value of `bearer-env:VARIABLE` sends `Bearer` plus the current value of that variable, `bearer-file:PATH` reads that file on every export, and `env:VARIABLE` sends the variable unchanged. The token stays out of the config file. `SIGHUP` reads the config file again and applies the header list, the timeout, and the CA bundle on the next export. Replacing the CA file has no effect until then. A new endpoint, protocol, or `insecure` value needs a restart; a reload with one is refused as a whole and logged, because its headers may hold a token for the new collector only. A file that does not parse leaves the running exporter in place. An export that has already started finishes with the settings it began with, except that header variables are read for every request, including retries. An HTTP redirect from the collector is not followed: the batch is dropped and counted, so set the final address as the endpoint. gRPC header names are lowercased. `--validate-config` checks syntax, CA bundles, and bearer token files. `--dump-schema` prints the JSON metric catalog. `max_series` (default 20000) caps guest, device, and volume series; other series are always kept and do not count. When the cap is reached, guests are left out in user id order, and a warning gives the number of omitted samples. `server.metrics_format: openmetrics` serves `/metrics` as OpenMetrics unless the client asks for plain text. Each collector can be toggled with `ZVM_EXPORTER_COLLECTOR_<NAME>`, for example `ZVM_EXPORTER_COLLECTOR_PCIF=true`.
 
 Disk pool names use Feilong's `TYPE:name` form, such as `ECKD:eckdpool1`. With an empty list the exporter calls `GET /host/diskpool` once and lets Feilong use the pool from its own configuration. The `zvm.disk.pool` label is the name you configured, or the pool name embedded in a details response, or `default` when neither is present.
 
@@ -334,25 +337,29 @@ NIC series also carry `network.interface.name` (the virtual device) and `zvm.vsw
 
 ### Paging, spool, and system CPU (`vmcp`, off by default)
 
-These series are the parity path for the 2017 paging, spool, and system CPU metrics. They come from three local CP commands, not from Feilong. See Performance impact for the command budget and privilege classes.
+These series are the parity path for the 2017 paging, spool, and system CPU metrics. They come from three local CP commands. See Performance impact for the command budget and privilege classes.
+
+Paging and spool totals can also come from Feilong. Feilong with [feilong#995](https://github.com/openmainframeproject/feilong/pull/995), which is merged and planned for Feilong 1.6.7, runs `QUERY ALLOC PAGE` and `QUERY ALLOC SPOOL` itself and adds `paging_total`, `paging_used`, `spool_total`, and `spool_used` to `GET /host`. When those fields are numbers, the exporter publishes the `allocated`, `used`, and `utilization` series of `zvm.paging` and `zvm.spool` from them, without enabling vmcp. When vmcp is also enabled, Feilong's totals win and vmcp's are dropped for that scrape, so a host never has two values for one series; `zvm.paging.rate` and the system CPU series still come from vmcp. When the fields are null or absent (an older Feilong, `use_smapi` left True, or the Feilong guest lacks class D), vmcp's totals are used if vmcp is enabled and its command succeeds; otherwise the series are absent. If Feilong stops answering, fresh vmcp totals replace the ones carried over from it. Feilong caches the result for `[monitor] cache_interval` (default 300 seconds), so with the default `scrape_interval` of 60 seconds the Feilong totals change at most every five minutes. Utilization is used divided by allocated on both paths, not Feilong's rounded `paging_percent_used`, and is published only when allocated is above zero.
 
 | Metric | Type | Source | Meaning |
 | --- | --- | --- | --- |
-| `zvm.paging.allocated` | gauge | `QUERY ALLOC PAGE` | Pages allocated to paging. Parity with `zvm_page_allocated_total`. |
-| `zvm.paging.used` | gauge | `QUERY ALLOC PAGE` | Pages in use. Parity with `zvm_page_used_total`. |
+| `zvm.paging.allocated` | gauge | `QUERY ALLOC PAGE` (Feilong or vmcp) | Pages allocated to paging. Parity with `zvm_page_allocated_total`. |
+| `zvm.paging.used` | gauge | `QUERY ALLOC PAGE` (Feilong or vmcp) | Pages in use. Parity with `zvm_page_used_total`. |
 | `zvm.paging.utilization` | gauge | allocated and used | Used divided by allocated, from 0 to 1. |
 | `zvm.paging.rate` | gauge | `INDICATE LOAD` | Instantaneous `PAGING-n/SEC`, in pages per second. |
-| `zvm.spool.allocated` | gauge | `QUERY ALLOC SPOOL` | Pages allocated to spool. Parity with `zvm_spool_allocated_total`. |
-| `zvm.spool.used` | gauge | `QUERY ALLOC SPOOL` | Pages in use. Parity with `zvm_spool_used_total`. |
+| `zvm.spool.allocated` | gauge | `QUERY ALLOC SPOOL` (Feilong or vmcp) | Pages allocated to spool. Parity with `zvm_spool_allocated_total`. |
+| `zvm.spool.used` | gauge | `QUERY ALLOC SPOOL` (Feilong or vmcp) | Pages in use. Parity with `zvm_spool_used_total`. |
 | `zvm.spool.utilization` | gauge | allocated and used | Used divided by allocated, from 0 to 1. |
 | `zvm.system.cpu.utilization` | gauge | `INDICATE LOAD` `AVGPROC` | System CPU utilization from 0 to 1. Parity with `zvm_system_cpu_in_use`. |
 | `zvm.system.cpu.count` | gauge | the count after `AVGPROC` | Processors `INDICATE LOAD` reports. This is not Feilong's `zvm.host.cpu.count`. |
-| `zvm.vmcp.up` | gauge | local | 1 when the last pass ran all three commands and every response parsed. |
-| `zvm.vmcp.cache_age` | gauge | local | Seconds since that pass. Prometheus and OTLP compute it at read time from a monotonic timestamp, so it climbs between refreshes and resets when the next pass runs. A scrape does not run CP. |
-| `zvm.vmcp.command_duration` | gauge | local | Seconds spent in the last pass. |
-| `zvm.vmcp.consecutive_failures` | gauge | local | Failure streak. The next attempt waits longer as this grows. |
+| `zvm.vmcp.up` | gauge | local | 1 when the last run of each of the three commands succeeded and its response parsed. |
+| `zvm.vmcp.cache_age` | gauge | local | Age in seconds of the oldest command result. Prometheus and OTLP compute it at read time from a monotonic timestamp, so it climbs between refreshes and drops when that command runs again. A scrape does not run CP. |
+| `zvm.vmcp.command_duration` | gauge | local | Seconds the last runs of the three commands took together. |
+| `zvm.vmcp.consecutive_failures` | gauge | local | Longest current failure streak among the three commands. That command's next attempt waits longer as this grows. |
 
 There is one series per metric. Volume rows and per-processor `PROC` lines are not labels.
+
+Allocated and used come from CP's `SUMMARY` line. z/VM 7.3 and later abbreviate large counts (`4890K` is 5,007,360 pages, base 1024) and round them. When `SUMMARY` is abbreviated, the exact sums of the extent rows replace it, but only when every extent row is exact, no extent is `SHARED`, and the sums round to `SUMMARY` within one suffix unit. Without a `SUMMARY` line the extent rows are summed, leaving out `SHARED` and `NOT FOUND` extents. These are the rules of Feilong's own `QUERY ALLOC` parser ([feilong#995](https://github.com/openmainframeproject/feilong/pull/995)), so both sources report the same totals.
 
 ## Performance impact
 
@@ -366,15 +373,15 @@ Power state and minidisks are the heavy calls: one HTTP request per guest. Minid
 
 ### vmcp
 
-The collector is off by default. Turn it on only on a Linux on Z guest that is allowed to issue the commands below. When it is on, one pass runs exactly these three commands, sequentially, and then caches the result:
+The collector is off by default. Turn it on only on a Linux on Z guest that is allowed to issue the commands below. When it is on, it runs exactly these three commands, sequentially, and caches each result:
 
 1. `QUERY ALLOC PAGE`
 2. `QUERY ALLOC SPOOL`
 3. `INDICATE LOAD`
 
-The pass runs at most once per `vmcp.interval` (default 60 seconds). Values below 30 seconds are rejected. Each command has its own hard subprocess timeout (default 5 seconds, maximum 10). Each stream is read only up to 64 KiB. A command that writes more than that is killed, reaped, and counted as a failed pass, so a huge reply cannot be buffered in memory. An HCP message with severity E rejects the output even when a SUMMARY line is mixed in. There is no per-guest CP command, no extra thread, no queue, and no CP Monitor or MONWRITE. The command list is fixed; the config cannot pass an arbitrary CP command.
+Each command runs at most once per `vmcp.interval` (default 60 seconds), on its own schedule. Values below 30 seconds are rejected. Each command has its own hard subprocess timeout (default 5 seconds, maximum 10). Each stream is read only up to 64 KiB. A command that writes more than that is killed, reaped, and counted as a failure of that command, so a huge reply cannot be buffered in memory. An HCP message with severity E rejects the output even when a SUMMARY line is mixed in. There is no per-guest CP command, no extra thread, no queue, and no CP Monitor or MONWRITE. The command list is fixed; the config cannot pass an arbitrary CP command.
 
-If a command is missing, times out, is rejected, or cannot be parsed, the next pass waits `interval * 2^n`, capped at 15 minutes. A clean pass resets that wait to the normal interval. `zvm.vmcp.cache_age` is computed when the snapshot is read, from a monotonic timestamp of the last pass, so it climbs between refreshes without another command.
+If a command is missing, times out, is rejected, or cannot be parsed, its series are dropped and its next run waits `interval * 2^n`, capped at 15 minutes, where n is its failure streak. The other commands keep their normal interval, so a missing class D privilege does not slow `INDICATE LOAD`. A successful run resets that command's wait to the normal interval and publishes its series again. The exporter does not serve a failed command's previous values: a missing series together with `zvm.vmcp.up` = 0 is the signal. Paging and spool totals that Feilong supplies stay published. `zvm.vmcp.cache_age` is computed when the snapshot is read, from the monotonic timestamp of the oldest command result, so it climbs between refreshes without another command.
 
 Worst case on a healthy system: three short CP queries a minute, each normally well under a second. The timeout budget is 15 seconds and is spent only if `vmcp` hangs. That is the whole z/VM cost of this collector.
 
@@ -390,29 +397,29 @@ s390 hypfs is not used. `INDICATE LOAD` already returns system CPU utilization i
 | `QUERY ALLOC SPOOL` | D | Spool totals. |
 | `INDICATE LOAD` | G (General User) | `AVGPROC` and the paging rate. |
 
-IBM's performance snapshot tells the operator to log on with class E because that procedure also uses other analyst commands. Class E does not by itself authorize `QUERY ALLOC` unless the installation has redefined command classes. Grant class D and class G, and confirm both on the system. An unauthorized command returns an HCP message. The exporter records the failure, serves the last good samples, and does not retry until the backoff expires.
+IBM's performance snapshot tells the operator to log on with class E because that procedure also uses other analyst commands. Class E does not by itself authorize `QUERY ALLOC` unless the installation has redefined command classes. Grant class D and class G, and confirm both on the system. An unauthorized command returns an HCP message. The exporter logs the failure, drops that command's series, and does not retry it until its backoff expires. The other commands keep running.
 
 ### Output assumptions to verify on a real system
 
-The fixtures are the examples in the z/VM 7.3 performance snapshot, plus an older `INDICATE LOAD` layout. Confirm these on the system you run:
+The fixtures are the examples in the z/VM 7.3 performance snapshot, an older `INDICATE LOAD` layout, and one real z/VM 7.4 `QUERY ALLOC PAGE` response. Confirm these on the system you run:
 
-* Volume rows are `volid rdev start end total in-use high percent`, with an optional note such as `DUMP`.
-* When every volume row is an unscaled integer, those rows are summed. On the published examples that sum matches "in use" exactly and is tighter than `SUMMARY`, because CP rounds a large `SUMMARY` with `K` = 1024, `M` = 1024 squared, and `G` = 1024 cubed.
-* If the volume list is missing, or a row is already scaled, `SUMMARY`'s first two numbers are allocated and used. `USABLE` is ignored. It can exclude drained or dump space.
+* Volume rows are `volid rdev start end total in-use high percent`, with an optional note such as `DUMP`, `SHARED`, or `NOT FOUND`. A volume's later extents can omit `volid` and `rdev`.
+* Suffixes are powers of 1024 (`K`, `M`, `G`, `T`, `P`). Allocated and used follow the `SUMMARY` rules under [Paging, spool, and system CPU](#paging-spool-and-system-cpu-vmcp-off-by-default): an exact `SUMMARY` is used as is, and an abbreviated one is replaced by the exact extent sums only under the conditions listed there.
+* The `USABLE` summary line is not used. A volume row whose volid is `USABLE` is an extent.
 * `AVGPROC-nnn% cc` is the system utilization and the processor count. `PROC` lines are not exported.
 * `PAGING-nnnn/SEC` is an instantaneous rate, not a counter.
 
 ## Gaps relative to the 2017 exporter
 
-Feilong's read API does not expose everything xCAT's SMAPI queries did. The exporter does not invent zeros for a source it cannot see. Paging, spool, and the system CPU ratio are restored only by the optional vmcp collector.
+Feilong's read API does not expose everything xCAT's SMAPI queries did. The exporter does not invent zeros for a source it cannot see. Paging and spool are restored by Feilong host info when the Feilong you run includes feilong#995 (planned for 1.6.7) and has `use_smapi` set to False, or by the optional vmcp collector. The system CPU ratio is restored only by vmcp.
 
 | 2017 metric | Status |
 | --- | --- |
 | `zvm_system_cpu_count` | Replaced by `zvm.host.cpu.count` from Feilong, and by `zvm.system.cpu.count` from `INDICATE LOAD` when vmcp is enabled. |
 | `zvm_system_memory_total`, `zvm_system_memory_in_use` | Replaced by `zvm.host.memory.limit` and `zvm.host.memory.usage`, in bytes. |
 | `zvm_disk_space_total`, `zvm_disk_space_free`, `zvm_disk_status` | Partial. Pool totals are in bytes after Feilong's whole-gigabyte rounding. Per-volume free space is in directory-manager units, not bytes, and there is no online/offline status bit. |
-| `zvm_page_allocated_total`, `zvm_page_used_total` | Feilong still has no paging API. `zvm.paging.allocated` and `zvm.paging.used` restore the totals when the vmcp collector is enabled. |
-| `zvm_spool_allocated_total`, `zvm_spool_used_total` | Feilong still has no spool API. `zvm.spool.allocated` and `zvm.spool.used` restore the totals when the vmcp collector is enabled. |
+| `zvm_page_allocated_total`, `zvm_page_used_total` | `zvm.paging.allocated` and `zvm.paging.used`, from Feilong host info with feilong#995, or from the vmcp collector. |
+| `zvm_spool_allocated_total`, `zvm_spool_used_total` | `zvm.spool.allocated` and `zvm.spool.used`, from Feilong host info with feilong#995, or from the vmcp collector. |
 | `zvm_system_cpu_in_use` | Not available from Feilong. `zvm.system.cpu.utilization` is `INDICATE LOAD` `AVGPROC` when vmcp is enabled. `zvm.host.cpu.used` remains a CPU count. |
 
 Other limits found while reading Feilong 1.6:
@@ -427,6 +434,12 @@ Other limits found while reading Feilong 1.6:
 
 [`examples/otel-collector.yaml`](examples/otel-collector.yaml) receives OTLP/gRPC on 4317 and OTLP/HTTP on 4318 and exposes a Prometheus endpoint on 8889.
 
+Three backend templates sit next to that file. Each one is a template. None of them has been run against a live tenant, and none of them contains a token. Copy the endpoint from the product UI.
+
+* [Dynatrace](examples/otel-collector-dynatrace.yaml) uses `otlphttp`. Set `DT_OTLP_ENDPOINT` to the base URL, with no `/v1/metrics` suffix, and `DT_API_TOKEN` to a token with `metrics.ingest`. The metrics pipeline runs `cumulativetodelta` before `batch`, with `initial_value: drop`. That processor is in collector-contrib, not the core collector. The first observation is kept and not sent, so a guest CPU total from before that point is not reported as one delta.
+* [Grafana Cloud](examples/otel-collector-grafana.yaml) uses `otlphttp`. Set `GRAFANA_OTLP_ENDPOINT` and `GRAFANA_OTLP_AUTHORIZATION` from the stack's OpenTelemetry tile. The host depends on the stack.
+* [Splunk Observability Cloud](examples/otel-collector-splunk.yaml) sends metrics with the `signalfx` exporter, which the core collector does not include. Set `SPLUNK_REALM` and `SPLUNK_ACCESS_TOKEN`. It does not send state-change logs. Splunk's gateway uses HEC for logs, and that path is not in the template.
+
 ```bash
 zvm-otel-exporter \
   --feilong-url https://feilong.example.com:8080 \
@@ -436,15 +449,15 @@ zvm-otel-exporter \
   --otlp-endpoint http://otel-collector:4317
 ```
 
-An `http://` gRPC endpoint is exported without TLS. Use an `https://` endpoint for a collector that presents a certificate, and set `ZVM_EXPORTER_OTLP_INSECURE=false`.
+An `http://` gRPC endpoint is exported without TLS. Use an `https://` endpoint for a collector that presents a certificate, and set `ZVM_EXPORTER_OTLP_INSECURE=false`. `otlp.ca_file` or `--otlp-ca-file` is the PEM bundle used to verify that certificate for both gRPC and HTTP.
 
 For OTLP/HTTP, a base URL such as `http://otel-collector:4318` is sent to `http://otel-collector:4318/v1/metrics`. A URL that already ends in `/v1/metrics` is left alone.
 
-The SDK exports cumulative sums, which matches Prometheus and Dynatrace's cumulative OTLP intake.
+The SDK exports cumulative sums. Prometheus accepts that. Dynatrace does not ingest a cumulative counter. Its OTLP mapping lists that combination as not applicable, and the backend works in delta. The Dynatrace collector template converts the sums before export. A direct post from this process still sends cumulative sums, so those counters would be dropped.
 
 ## Dynatrace
 
-You can skip the collector and post OTLP/HTTP straight at a Dynatrace environment. Create an API token with the `metrics.ingest` scope and copy the OTLP URL from the Dynatrace UI rather than guessing a region host. The SaaS metrics path is:
+You can skip the collector and post OTLP/HTTP straight at a Dynatrace environment. That post is still cumulative, so Dynatrace drops the counters. Gauges are unaffected. Use the collector template when the counters have to arrive. Create an API token with the `metrics.ingest` scope and copy the OTLP URL from the Dynatrace UI rather than guessing a region host. The SaaS metrics path is:
 
 `https://{your-environment-id}.live.dynatrace.com/api/v2/otlp/v1/metrics`
 
@@ -486,7 +499,7 @@ The mock server and fixture live in `src/zvm_otel_exporter/mock.py` and `src/zvm
 
 * Run the exporter against a real Feilong and z/VM pair. Compare `GET /host`, `GET /host/diskpool?details=true`, and `GET /guests/stats` with the conversions in this README, especially disk-pool gigabytes, guest `total_memory`, and `max_cpu_limit`.
 * Propose the project to the Open Mainframe Project as a repository next to Feilong, with a maintainer from the Feilong or z/VM community.
-* Ask Feilong for the gaps that block parity with the 2017 exporter: paging allocation, spool allocation, and a system CPU utilization figure (or the rest of the monitor sample buckets). A batched power-state route would also remove one request per guest.
+* Ask Feilong for the remaining gaps that block parity with the 2017 exporter: a system CPU utilization figure (or the rest of the monitor sample buckets). Paging and spool allocation were added by feilong#995. A batched power-state route would also remove one request per guest.
 * Add a recording of a live scrape to the docs once a z/VM system is available.
 
 ## License

@@ -68,9 +68,13 @@ def test_full_scrape_matches_fixture(mock_feilong) -> None:
     assert sample_values(snapshot, "zvm.smapi.calls", **{"zvm.smapi.call.state": "fail"}) == [1]
     assert sample_values(snapshot, "zvm.feilong.info") == [1]
     assert sample_values(snapshot, "zvm.exporter.up") == [1]
+    host = fixture["host"]
+    assert sample_values(snapshot, "zvm.paging.allocated") == [host["paging_total"]]
+    assert sample_values(snapshot, "zvm.paging.used") == [host["paging_used"]]
+    assert sample_values(snapshot, "zvm.spool.allocated") == [host["spool_total"]]
+    assert sample_values(snapshot, "zvm.spool.used") == [host["spool_used"]]
     names = {sample.name for sample in snapshot.samples}
     assert "zvm.page" not in " ".join(names)
-    assert "spool" not in " ".join(names)
 
 
 def test_batches_guest_stats(mock_feilong) -> None:

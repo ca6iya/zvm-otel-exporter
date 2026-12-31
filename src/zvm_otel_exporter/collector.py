@@ -5,7 +5,7 @@
 
 A connection or authentication failure marks Feilong down for the rest of that
 scrape, so a dead host does not wait out a timeout on every route. The last
-successful z/VM series are kept and ``zvm.exporter.scrape.stale`` is set, and
+successful Feilong series are kept and ``zvm.exporter.scrape.stale`` is set, and
 the HTTP server keeps answering.
 """
 
@@ -96,15 +96,19 @@ class Collector:
                 self.api_errors += 1
             fresh, host_ok = [], False
             self.power_complete = False
+        # A failed vmcp command's series are dropped, so only the rest is kept
+        # for a later scrape that fails.
+        keep = list(fresh)
         vmcp_ok = False
         if self.vmcp is not None:
             host = self.host_name or self.config.vmcp.host_name or "local"
             reading = self.vmcp.collect(host)
-            fresh.extend(reading.samples)
+            fresh.extend(_without_alloc_in(fresh, reading.samples))
             vmcp_ok = reading.ok
         info = identity_sample(self.identity.observe(discovered_from_samples(fresh)))
         if info is not None:
             fresh.append(info)
+            keep.append(info)
         if not self.config.feilong.enabled:
             up = vmcp_ok
         elif self.config.collectors.host:
@@ -112,13 +116,17 @@ class Collector:
         else:
             up = not self._down
         if up:
-            self.last_good = tuple(fresh)
+            self.last_good = tuple(keep)
             self.last_success = wall
             zvm_samples = list(fresh)
             stale = False
         else:
             fresh_names = {sample.name for sample in fresh}
-            carried = [sample for sample in self.last_good if sample.name not in fresh_names]
+            carried = [
+                sample
+                for sample in _without_alloc_in(fresh, self.last_good)
+                if sample.name not in fresh_names
+            ]
             zvm_samples = [*carried, *fresh]
             stale = bool(carried)
         duration = time.perf_counter() - started
@@ -398,6 +406,31 @@ class Collector:
             )
             return ordered[:limit]
         return ordered
+
+
+_ALLOC_PREFIXES = ("zvm.paging", "zvm.spool")
+_ALLOC_SUFFIXES = (".allocated", ".used", ".utilization")
+
+
+def _without_alloc_in(fresh: list[Sample], samples: tuple[Sample, ...]) -> list[Sample]:
+    """Drop paging or spool totals from ``samples`` when ``fresh`` already has them.
+
+    Allocated, used, and utilization are dropped as one group, so they always
+    come from the same source: Feilong before vmcp, and vmcp before totals
+    carried over from Feilong. Utilization is absent when nothing is allocated,
+    so its name alone does not show that a source was read. ``zvm.paging.rate``
+    (INDICATE LOAD) always comes from vmcp.
+    """
+
+    found = {
+        prefix
+        for prefix in _ALLOC_PREFIXES
+        if any(sample.name == f"{prefix}.allocated" for sample in fresh)
+    }
+    if not found:
+        return list(samples)
+    dropped = {prefix + suffix for prefix in found for suffix in _ALLOC_SUFFIXES}
+    return [sample for sample in samples if sample.name not in dropped]
 
 
 def _merge_ids(managed: list[str] | None, host_guests: list[str] | None) -> list[str]:

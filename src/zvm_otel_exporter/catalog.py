@@ -432,14 +432,14 @@ CATALOG: dict[str, MetricDef] = {
         ),
         _g(
             "zvm.paging.allocated",
-            "Paging pages allocated on the z/VM system (QUERY ALLOC PAGE). "
+            "Paging pages allocated on the z/VM system (QUERY ALLOC PAGE, from Feilong host info or local vmcp). "
             "Parity with the 2017 zvm_page_allocated_total series.",
             "{page}",
             _HOST,
         ),
         _g(
             "zvm.paging.used",
-            "Paging pages in use (QUERY ALLOC PAGE). "
+            "Paging pages in use (QUERY ALLOC PAGE, from Feilong host info or local vmcp). "
             "Parity with the 2017 zvm_page_used_total series.",
             "{page}",
             _HOST,
@@ -458,14 +458,14 @@ CATALOG: dict[str, MetricDef] = {
         ),
         _g(
             "zvm.spool.allocated",
-            "Spool pages allocated on the z/VM system (QUERY ALLOC SPOOL). "
+            "Spool pages allocated on the z/VM system (QUERY ALLOC SPOOL, from Feilong host info or local vmcp). "
             "Parity with the 2017 zvm_spool_allocated_total series.",
             "{page}",
             _HOST,
         ),
         _g(
             "zvm.spool.used",
-            "Spool pages in use (QUERY ALLOC SPOOL). "
+            "Spool pages in use (QUERY ALLOC SPOOL, from Feilong host info or local vmcp). "
             "Parity with the 2017 zvm_spool_used_total series.",
             "{page}",
             _HOST,
@@ -491,31 +491,49 @@ CATALOG: dict[str, MetricDef] = {
         ),
         _g(
             "zvm.vmcp.up",
-            "1 when the last vmcp pass ran all three CP commands successfully.",
+            "1 when the last run of each of the three vmcp CP commands succeeded and parsed.",
             "1",
             _HOST,
         ),
         _g(
             "zvm.vmcp.cache_age",
-            "Seconds since the last vmcp command pass, read from a monotonic timestamp "
+            "Age in seconds of the oldest vmcp command result, read from a monotonic timestamp "
             "when Prometheus or OTLP exports the snapshot. Scrapes within the interval do not run CP.",
             "s",
             _HOST,
         ),
         _g(
             "zvm.vmcp.command_duration",
-            "Seconds spent in the last vmcp command pass, including timeouts.",
+            "Seconds the last runs of the three vmcp commands took together, including timeouts.",
             "s",
             _HOST,
         ),
         _g(
             "zvm.vmcp.consecutive_failures",
-            "Consecutive vmcp passes that had a command or parse failure. Resets after a clean pass.",
+            "Longest current failure streak among the three vmcp commands. "
+            "A command's streak resets when it succeeds.",
             "1",
             _HOST,
         ),
     )
 }
+
+
+def schema_document() -> dict[str, object]:
+    """JSON catalog written by ``--dump-schema``."""
+
+    return {
+        "metrics": [
+            {
+                "name": item.name,
+                "type": item.type,
+                "unit": item.unit,
+                "description": item.description,
+                "labels": list(item.labels),
+            }
+            for item in CATALOG.values()
+        ]
+    }
 
 
 def prometheus_label(name: str) -> str:
