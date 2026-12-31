@@ -131,12 +131,146 @@ def test_cache_and_backoff_limit_cp_commands() -> None:
     failed = _source(failing, clock)
     assert failed.collect("OPNSTK2").ok is False
     assert len(failing.calls) == 3
+    # PAGE backs off to 120 seconds; SPOOL and LOAD keep their interval.
     clock.now += 60
     failed.collect("OPNSTK2")
-    assert len(failing.calls) == 3
+    assert [call[-1] for call in failing.calls[3:]] == ["SPOOL", "LOAD"]
     clock.now += 60
     failed.collect("OPNSTK2")
-    assert len(failing.calls) == 6
+    assert [call[-1] for call in failing.calls[5:]] == ["PAGE", "SPOOL", "LOAD"]
+
+
+def _calls_of(runner: FakeRunner, key: str) -> int:
+    return sum(1 for call in runner.calls if call[-1] == key)
+
+
+def test_failing_command_does_not_delay_the_others() -> None:
+    # A guest without class D: both QUERY ALLOC commands fail, INDICATE LOAD works.
+    clock = Clock()
+    runner = FakeRunner(_outputs(), fail={"PAGE", "SPOOL"})
+    source = _source(runner, clock)
+    first = source.collect("OPNSTK2")
+    assert first.ok is False
+    assert sample_values(first, "zvm.system.cpu.utilization") == [0.61]
+    assert sample_values(first, "zvm.paging.used") == []
+    assert sample_values(first, "zvm.spool.used") == []
+    assert sample_values(first, "zvm.vmcp.up") == [0.0]
+    assert sample_values(first, "zvm.vmcp.consecutive_failures") == [1.0]
+    # Over 15 minutes LOAD runs every minute; the failing commands back off
+    # 120, 240, 480 seconds, then stay at the 900-second cap.
+    for _ in range(15):
+        clock.now += 60
+        reading = source.collect("OPNSTK2")
+        assert sample_values(reading, "zvm.system.cpu.utilization") == [0.61]
+    assert _calls_of(runner, "LOAD") == 16
+    assert _calls_of(runner, "PAGE") == _calls_of(runner, "SPOOL") == 4
+    assert sample_values(reading, "zvm.vmcp.consecutive_failures") == [4.0]
+    clock.now += 900
+    source.collect("OPNSTK2")
+    assert _calls_of(runner, "PAGE") == 5
+
+
+def test_a_command_may_fail_for_weeks() -> None:
+    # A loaded interval is a float, and 2 ** 1024 does not fit in one.
+    clock = Clock()
+    runner = FakeRunner(_outputs(), fail={"PAGE", "SPOOL"})
+    source = _source(runner, clock, interval=60.0)
+    for _ in range(1100):
+        reading = source.collect("OPNSTK2")
+        clock.now += 900
+    assert _calls_of(runner, "PAGE") == 1100
+    assert sample_values(reading, "zvm.system.cpu.utilization") == [0.61]
+    assert sample_values(reading, "zvm.vmcp.consecutive_failures") == [1100]
+
+
+class SlowRunner(FakeRunner):
+    """Commands in ``slow`` take 10 seconds and time out; the others take none."""
+
+    def __init__(self, clock: Clock, slow: set[str]) -> None:
+        super().__init__(_outputs(), fail=slow)
+        self.clock = clock
+        self.started: dict[str, list[float]] = {}
+
+    def run(self, args: tuple[str, ...], timeout: float) -> CommandResult:
+        self.started.setdefault(args[-1], []).append(self.clock.now)
+        if args[-1] in self.fail:
+            self.clock.now += 10
+        return super().run(args, timeout)
+
+
+def test_slow_commands_do_not_shorten_the_interval_of_the_next_one() -> None:
+    clock = Clock()
+    runner = SlowRunner(clock, {"PAGE", "SPOOL"})
+    source = _source(runner, clock)
+    for _ in range(60):
+        source.collect("OPNSTK2")
+        clock.now += 10
+    for key, wait in (("PAGE", 120), ("LOAD", 60)):
+        starts = runner.started[key]
+        assert len(starts) > 2
+        assert min(b - a for a, b in zip(starts, starts[1:], strict=False)) >= wait
+
+
+def test_command_duration_keeps_a_slow_run_until_the_next_one() -> None:
+    clock = Clock()
+    source = _source(SlowRunner(clock, {"PAGE", "SPOOL"}), clock)
+    for _ in range(20):
+        reading = source.collect("OPNSTK2")
+        assert sample_values(reading, "zvm.vmcp.command_duration") == [20]
+        clock.now += 60
+
+
+def test_collector_does_not_serve_old_values_of_a_failed_command() -> None:
+    clock = Clock()
+    runner = FakeRunner(_outputs())
+    config = make_config("http://127.0.0.1:9")
+    config.feilong.enabled = False
+    config.vmcp.enabled = True
+    client = FeilongClient(config.feilong, [])
+    collector = Collector(client, config, vmcp=VmcpSource(config.vmcp, runner=runner, clock=clock))
+    try:
+        assert sample_values(collector.collect(), "zvm.paging.used") == [14812]
+        runner.fail = {"PAGE"}
+        clock.now += 60
+        failed = collector.collect()
+    finally:
+        client.close()
+    assert sample_values(failed, "zvm.paging.used") == []
+    assert sample_values(failed, "zvm.system.cpu.utilization") == [0.61]
+    assert sample_values(failed, "zvm.vmcp.up") == [0]
+    assert sample_values(failed, "zvm.exporter.scrape.stale") == [0]
+
+
+def test_command_recovers_and_its_series_return() -> None:
+    clock = Clock()
+    runner = FakeRunner(_outputs(), fail={"SPOOL"})
+    source = _source(runner, clock)
+    assert sample_values(source.collect("OPNSTK2"), "zvm.spool.used") == []
+    runner.fail = set()
+    clock.now += 60
+    # SPOOL is still backing off (120 seconds); its series stay absent.
+    reading = source.collect("OPNSTK2")
+    assert sample_values(reading, "zvm.spool.used") == []
+    assert reading.ok is False
+    clock.now += 60
+    reading = source.collect("OPNSTK2")
+    assert reading.ok is True
+    assert sample_values(reading, "zvm.spool.used") != []
+    assert sample_values(reading, "zvm.vmcp.up") == [1.0]
+    assert sample_values(reading, "zvm.vmcp.consecutive_failures") == [0.0]
+
+
+def test_cache_age_is_the_oldest_command_result() -> None:
+    clock = Clock()
+    runner = FakeRunner(_outputs(), fail={"PAGE"})
+    source = _source(runner, clock)
+    source.collect("OPNSTK2")
+    assert source.cached_at == clock.now
+    clock.now += 60
+    reading = source.collect("OPNSTK2")
+    # SPOOL and LOAD ran now; PAGE last ran 60 seconds ago.
+    assert source.cached_at == clock.now - 60
+    assert sample_values(reading, "zvm.vmcp.cache_age") == [60.0]
 
 
 def test_concurrent_collect_does_not_double_commands() -> None:
