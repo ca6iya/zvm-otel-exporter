@@ -112,7 +112,7 @@ pub fn contract() -> &'static [Series] {
             name: RUNTIME_UP,
             origin: Origin::GuestFile,
             unit: "1",
-            note: "1 when this guest has a Java, Tomcat, WebLogic, or HTTP server process. The label runtime is one of those four names.",
+            note: "1 when this guest has a Java, Tomcat, WebLogic, or HTTP server process. 0 only when every process was visible. The label runtime is one of those four names.",
         },
         Series {
             name: RUNTIME_PROCESSES,

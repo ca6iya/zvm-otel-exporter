@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::contract::{
@@ -106,6 +107,47 @@ impl Default for Paths {
             runtimes: true,
         }
     }
+}
+
+struct RuntimeRow {
+    totals: runtime::RuntimeTotals,
+    /// False when only `up` is known, because some processes were not visible.
+    measured: bool,
+}
+
+/// The runtimes to export. A zero that was not measured is left out: after an
+/// incomplete scan only a runtime that was seen is reported, as up.
+fn runtime_rows(proc_root: &Path) -> Vec<RuntimeRow> {
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    let (rows, problem) = match runtime::scan(proc_root) {
+        Ok(scan) => {
+            let complete = scan.complete;
+            let rows = scan
+                .totals
+                .into_iter()
+                .filter(|totals| complete || totals.processes > 0)
+                .map(|totals| RuntimeRow {
+                    totals,
+                    measured: complete,
+                })
+                .collect();
+            let problem = (!complete).then(|| {
+                "some processes are hidden from this user; runtime totals are not exported"
+                    .to_string()
+            });
+            (rows, problem)
+        }
+        Err(err) => (
+            Vec::new(),
+            Some(format!("{err}; runtime series are not exported")),
+        ),
+    };
+    // Once per change, not once per scrape.
+    let reported = REPORTED.swap(problem.is_some(), Ordering::Relaxed);
+    if let (Some(problem), false) = (problem, reported) {
+        eprintln!("zvm-agent: {problem}");
+    }
+    rows
 }
 
 pub fn collect(paths: &Paths) -> Result<Snapshot> {
@@ -252,30 +294,27 @@ pub fn collect(paths: &Paths) -> Result<Snapshot> {
     }
 
     if paths.runtimes {
-        // No series is better than a zero that was not measured, and the guest
-        // files are still worth exporting.
-        let rows = runtime::scan(&paths.proc_root).unwrap_or_else(|err| {
-            eprintln!("zvm-agent: {err}; no runtime series in this snapshot");
-            Vec::new()
-        });
-        for row in rows {
-            let attr = vec![("runtime".to_string(), row.runtime.to_string())];
+        for row in runtime_rows(&paths.proc_root) {
+            let attr = vec![("runtime".to_string(), row.totals.runtime.to_string())];
             points.push(Point {
                 name: RUNTIME_UP,
                 description: "1 when at least one process of this runtime is running.",
                 unit: "1",
                 kind: Kind::Gauge,
                 attributes: attr.clone(),
-                value: if row.processes > 0 { 1.0 } else { 0.0 },
+                value: if row.totals.processes > 0 { 1.0 } else { 0.0 },
                 start_unix_nano: 0,
             });
+            if !row.measured {
+                continue;
+            }
             points.push(Point {
                 name: RUNTIME_PROCESSES,
                 description: "Processes classified as this runtime. Command lines are not labels.",
                 unit: "{process}",
                 kind: Kind::Gauge,
                 attributes: attr.clone(),
-                value: row.processes as f64,
+                value: row.totals.processes as f64,
                 start_unix_nano: 0,
             });
             points.push(Point {
@@ -284,7 +323,7 @@ pub fn collect(paths: &Paths) -> Result<Snapshot> {
             unit: "s",
             kind: Kind::Gauge,
             attributes: attr.clone(),
-            value: row.cpu_seconds,
+            value: row.totals.cpu_seconds,
             start_unix_nano: 0,
         });
             points.push(Point {
@@ -293,7 +332,7 @@ pub fn collect(paths: &Paths) -> Result<Snapshot> {
                 unit: "By",
                 kind: Kind::Gauge,
                 attributes: attr.clone(),
-                value: row.memory_bytes,
+                value: row.totals.memory_bytes,
                 start_unix_nano: 0,
             });
             points.push(Point {
@@ -302,7 +341,7 @@ pub fn collect(paths: &Paths) -> Result<Snapshot> {
                 unit: "{thread}",
                 kind: Kind::Gauge,
                 attributes: attr,
-                value: row.threads as f64,
+                value: row.totals.threads as f64,
                 start_unix_nano: 0,
             });
         }
@@ -1167,6 +1206,25 @@ mod tests {
             .points
             .iter()
             .any(|point| point.name == RUNTIME_UP && point.value == 1.0));
+        // Process 1 is not listed, so other processes may be hidden too.
+        assert!(full
+            .points
+            .iter()
+            .filter(|point| point.name.starts_with("zvm.linux.runtime."))
+            .all(|point| point.name == RUNTIME_UP && point.value == 1.0));
+        for file in ["comm", "cmdline", "stat"] {
+            fs::create_dir_all(paths.proc_root.join("1")).unwrap();
+            fs::write(paths.proc_root.join("1").join(file), "init").unwrap();
+        }
+        let complete = collect(&paths).unwrap();
+        assert_eq!(
+            complete
+                .points
+                .iter()
+                .filter(|point| point.name.starts_with("zvm.linux.runtime."))
+                .count(),
+            20
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

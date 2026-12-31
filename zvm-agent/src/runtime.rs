@@ -9,14 +9,15 @@
 //! `/proc`.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Read};
 use std::path::Path;
 
 use crate::error::{Error, Result};
 use crate::procfs::USER_HZ;
 
-/// A WebLogic class path can fill many kibibytes before the main class.
-const CMDLINE_CAP: usize = 256 * 1024;
+/// Enough of a command line to hold the program name, which is all that is
+/// read for a process that is not a JVM.
+const PROGRAM_CAP: u64 = 4096;
 
 const RUNTIMES: [&str; 4] = ["java", "tomcat", "weblogic", "http"];
 
@@ -56,14 +57,34 @@ struct Acc {
     threads: u64,
 }
 
-pub fn scan(proc_root: &Path) -> Result<Vec<RuntimeTotals>> {
+/// The totals of one pass over the process list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scan {
+    pub totals: Vec<RuntimeTotals>,
+    /// False when a process was hidden or unreadable. The totals are then a
+    /// lower bound, and a count of zero does not mean that nothing is running.
+    pub complete: bool,
+}
+
+struct Process {
+    runtime: Runtime,
+    cpu_ticks: u64,
+    rss_bytes: u64,
+    threads: u64,
+}
+
+pub fn scan(proc_root: &Path) -> Result<Scan> {
     let mut acc = [Acc::default(); 4];
+    let mut complete = true;
+    // Process 1 always exists. With hidepid=2 it is missing from the list, and
+    // so are the other processes this user may not see.
+    let mut init_listed = false;
     let entries = fs::read_dir(proc_root)
         .map_err(|_| Error::new(format!("cannot list processes in {}", proc_root.display())))?;
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) if gone(&err) => continue,
             Err(_) => {
                 return Err(Error::new(format!(
                     "cannot list processes in {}",
@@ -72,27 +93,24 @@ pub fn scan(proc_root: &Path) -> Result<Vec<RuntimeTotals>> {
             }
         };
         let name = entry.file_name();
-        let Some(name) = name.to_str() else {
+        let Some(pid) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
             continue;
         };
-        if name.parse::<u32>().is_err() {
-            continue;
+        init_listed |= pid == 1;
+        match read_process(&entry.path()) {
+            Ok(Some(process)) => {
+                let slot = &mut acc[process.runtime.index()];
+                slot.processes += 1;
+                slot.cpu_ticks += process.cpu_ticks;
+                slot.rss_bytes += process.rss_bytes;
+                slot.threads += process.threads;
+            }
+            Ok(None) => {}
+            Err(err) if gone(&err) => {}
+            Err(_) => complete = false,
         }
-        let dir = entry.path();
-        let Some(kind) = classify(&read_comm(&dir), &read_cmdline(&dir)) else {
-            continue;
-        };
-        let Some((cpu_ticks, stat_threads)) = read_stat(&dir) else {
-            continue;
-        };
-        let (threads, rss_bytes) = read_status(&dir);
-        let slot = &mut acc[kind.index()];
-        slot.processes += 1;
-        slot.cpu_ticks += cpu_ticks;
-        slot.rss_bytes += rss_bytes;
-        slot.threads += threads.unwrap_or(stat_threads);
     }
-    Ok(RUNTIMES
+    let totals = RUNTIMES
         .iter()
         .enumerate()
         .map(|(index, runtime)| RuntimeTotals {
@@ -102,19 +120,55 @@ pub fn scan(proc_root: &Path) -> Result<Vec<RuntimeTotals>> {
             memory_bytes: acc[index].rss_bytes as f64,
             threads: acc[index].threads,
         })
-        .collect())
+        .collect();
+    Ok(Scan {
+        totals,
+        complete: complete && init_listed,
+    })
+}
+
+/// True when the process exited between the listing and the read.
+fn gone(err: &io::Error) -> bool {
+    const ESRCH: i32 = 3;
+    err.kind() == ErrorKind::NotFound || err.raw_os_error() == Some(ESRCH)
+}
+
+/// One running process of a known runtime, or None for any other process.
+fn read_process(dir: &Path) -> io::Result<Option<Process>> {
+    let comm = read_lossy(&dir.join("comm"))?;
+    let cmdline = read_cmdline(dir, &comm)?;
+    let Some(runtime) = classify(&comm, &cmdline) else {
+        return Ok(None);
+    };
+    let Some((cpu_ticks, stat_threads)) = parse_stat(&read_lossy(&dir.join("stat"))?)? else {
+        return Ok(None);
+    };
+    let status = read_lossy(&dir.join("status"))?;
+    // Without VmRSS the process has already given up its memory and is exiting.
+    let Some(rss_bytes) = status_number(&status, "VmRSS:").map(|kb| kb.saturating_mul(1024)) else {
+        return Ok(None);
+    };
+    Ok(Some(Process {
+        runtime,
+        cpu_ticks,
+        rss_bytes,
+        threads: status_number(&status, "Threads:").unwrap_or(stat_threads),
+    }))
+}
+
+fn read_lossy(path: &Path) -> io::Result<String> {
+    Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
 }
 
 /// The program itself has to be `java`. A shell or `sudo` that only names a JVM
 /// in its arguments would count the same runtime twice.
-fn is_jvm(comm: &str, program: &str) -> bool {
-    comm == "java" || program.rsplit('/').next() == Some("java")
+fn is_jvm(comm: &str, cmdline: &str) -> bool {
+    let program = cmdline.split('\0').next().unwrap_or("");
+    comm.trim() == "java" || program.rsplit('/').next() == Some("java")
 }
 
 fn classify(comm: &str, cmdline: &str) -> Option<Runtime> {
-    let comm = comm.trim();
-    let program = cmdline.split('\0').next().unwrap_or("");
-    if is_jvm(comm, program) {
+    if is_jvm(comm, cmdline) {
         let lower = cmdline.to_ascii_lowercase();
         if lower.contains("weblogic.server") {
             return Some(Runtime::Weblogic);
@@ -127,63 +181,51 @@ fn classify(comm: &str, cmdline: &str) -> Option<Runtime> {
         }
         return Some(Runtime::Java);
     }
-    if matches!(comm, "httpd" | "nginx" | "apache2") {
+    if matches!(comm.trim(), "httpd" | "nginx" | "apache2") {
         return Some(Runtime::Http);
     }
     None
 }
 
-fn read_comm(dir: &Path) -> String {
-    fs::read_to_string(dir.join("comm"))
-        .unwrap_or_default()
-        .trim()
-        .to_string()
-}
-
-fn read_cmdline(dir: &Path) -> String {
+/// The whole command line of a JVM, because the main class can follow a long
+/// class path. The kernel limits its size. Other processes need only the
+/// program name.
+fn read_cmdline(dir: &Path, comm: &str) -> io::Result<String> {
+    let mut file = fs::File::open(dir.join("cmdline"))?;
     let mut bytes = Vec::new();
-    let Ok(file) = fs::File::open(dir.join("cmdline")) else {
-        return String::new();
-    };
-    let mut reader = std::io::Read::take(file, CMDLINE_CAP as u64);
-    if std::io::Read::read_to_end(&mut reader, &mut bytes).is_err() {
-        return String::new();
+    file.by_ref().take(PROGRAM_CAP).read_to_end(&mut bytes)?;
+    if is_jvm(comm, &String::from_utf8_lossy(&bytes)) {
+        file.read_to_end(&mut bytes)?;
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn read_stat(dir: &Path) -> Option<(u64, u64)> {
-    let text = fs::read_to_string(dir.join("stat")).ok()?;
-    let end = text.rfind(')')?;
-    let fields: Vec<&str> = text[end + 1..].split_whitespace().collect();
-    // A dead process stays listed until its parent collects it.
-    if matches!(*fields.first()?, "Z" | "X") {
-        return None;
-    }
-    let utime: u64 = fields.get(11)?.parse().ok()?;
-    let stime: u64 = fields.get(12)?.parse().ok()?;
-    let threads: u64 = fields
-        .get(17)
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
-    Some((utime.saturating_add(stime), threads))
-}
-
-fn read_status(dir: &Path) -> (Option<u64>, u64) {
-    let Ok(text) = fs::read_to_string(dir.join("status")) else {
-        return (None, 0);
+/// CPU ticks and threads, or None for a dead process that its parent has not
+/// collected yet.
+fn parse_stat(text: &str) -> io::Result<Option<(u64, u64)>> {
+    let fields: Vec<&str> = match text.rfind(')') {
+        Some(end) => text[end + 1..].split_whitespace().collect(),
+        None => Vec::new(),
     };
-    let mut threads = None;
-    let mut rss_bytes = 0;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("Threads:") {
-            threads = rest.trim().parse().ok();
-        } else if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let kb = rest.split_whitespace().next().unwrap_or("");
-            rss_bytes = kb.parse::<u64>().unwrap_or(0).saturating_mul(1024);
+    if matches!(fields.first(), Some(&"Z") | Some(&"X")) {
+        return Ok(None);
+    }
+    let number = |index: usize| {
+        fields
+            .get(index)
+            .and_then(|value| value.parse::<u64>().ok())
+    };
+    match (number(11), number(12)) {
+        (Some(utime), Some(stime)) => {
+            Ok(Some((utime.saturating_add(stime), number(17).unwrap_or(0))))
         }
+        _ => Err(ErrorKind::InvalidData.into()),
     }
-    (threads, rss_bytes)
+}
+
+fn status_number(status: &str, key: &str) -> Option<u64> {
+    let rest = status.lines().find_map(|line| line.strip_prefix(key))?;
+    rest.split_whitespace().next()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -212,12 +254,14 @@ mod tests {
         );
         write_proc(&root, 12, "java", "java -jar /opt/app.jar", 50, 2);
         write_proc(&root, 13, "nginx", "nginx: master process", 10, 1);
+        write_proc(&root, 1, "systemd", "/sbin/init", 1, 1);
         write_proc(&root, 14, "bash", "bash", 1, 1);
         write_proc(&root, 15, "bash", "bash check.sh weblogic.Server", 90, 32);
-        let totals = scan(&root).unwrap();
-        let missing = scan(&root.join("missing"));
+        let scan = scan(&root).unwrap();
+        let totals = &scan.totals;
         let _ = fs::remove_dir_all(&root);
-        assert!(missing.is_err());
+        assert!(super::scan(&root.join("missing")).is_err());
+        assert!(scan.complete);
         let tomcat = totals.iter().find(|row| row.runtime == "tomcat").unwrap();
         assert_eq!(tomcat.processes, 1);
         assert_eq!(tomcat.cpu_seconds, 2.0);
@@ -263,13 +307,14 @@ mod tests {
     fn a_long_class_path_does_not_hide_the_main_class() {
         let root = std::env::temp_dir().join(format!("zvm-agent-longcp-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let class_path = "/opt/oracle/lib/example.jar:".repeat(1000);
+        let class_path = "/opt/oracle/lib/example.jar:".repeat(20_000);
         let cmdline = format!("java -cp {class_path} weblogic.Server");
         write_proc(&root, 20, "java", &cmdline, 1, 1);
-        let totals = scan(&root).unwrap();
+        let scan = scan(&root).unwrap();
+        let totals = &scan.totals;
         let _ = fs::remove_dir_all(&root);
-        assert_eq!(processes(&totals, "weblogic"), 1);
-        assert_eq!(processes(&totals, "java"), 0);
+        assert_eq!(processes(totals, "weblogic"), 1);
+        assert_eq!(processes(totals, "java"), 0);
     }
 
     #[test]
@@ -285,10 +330,49 @@ mod tests {
             "32 (nginx) Z 1 1 1 0 -1 0 0 0 0 0 5 0 0 0 20 0 1 0 0 0 0\n",
         )
         .unwrap();
-        let totals = scan(&root).unwrap();
+        let scan = scan(&root).unwrap();
+        let totals = &scan.totals;
         let _ = fs::remove_dir_all(&root);
-        assert_eq!(processes(&totals, "java"), 1);
-        assert_eq!(processes(&totals, "http"), 0);
+        assert_eq!(processes(totals, "java"), 1);
+        assert_eq!(processes(totals, "http"), 0);
+    }
+
+    #[test]
+    fn a_process_that_exits_during_the_scan_is_not_counted() {
+        let root = std::env::temp_dir().join(format!("zvm-agent-exit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        write_proc(&root, 1, "systemd", "/sbin/init", 1, 1);
+        write_proc(&root, 40, "nginx", "nginx: master process", 1, 8);
+        write_proc(&root, 41, "nginx", "nginx: worker process", 1, 8);
+        fs::remove_file(root.join("41/status")).unwrap();
+        write_proc(&root, 42, "nginx", "nginx: worker process", 1, 8);
+        fs::write(root.join("42/status"), "Name:\tnginx\nThreads:\t1\n").unwrap();
+        let scan = scan(&root).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(processes(&scan.totals, "http"), 1);
+        assert!(scan.complete);
+    }
+
+    #[test]
+    fn a_hidden_or_unreadable_process_makes_the_scan_incomplete() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("zvm-agent-hidden-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // hidepid=2: only this user's processes are listed.
+        write_proc(&root, 50, "nginx", "nginx: master process", 1, 8);
+        assert!(!scan(&root).unwrap().complete);
+        // hidepid=1: the process is listed and its files are refused.
+        write_proc(&root, 1, "systemd", "/sbin/init", 1, 1);
+        assert!(scan(&root).unwrap().complete);
+        write_proc(&root, 51, "java", "java -jar /opt/app.jar", 1, 8);
+        let comm = root.join("51/comm");
+        fs::set_permissions(&comm, fs::Permissions::from_mode(0o000)).unwrap();
+        let refused = fs::read(&comm).is_err();
+        let refused_scan = scan(&root).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        // Root can read it anyway.
+        assert_eq!(refused_scan.complete, !refused);
+        assert_eq!(processes(&refused_scan.totals, "http"), 1);
     }
 
     fn write_proc(root: &Path, pid: u32, comm: &str, cmdline: &str, cpu_ticks: u64, rss_kb: u64) {
