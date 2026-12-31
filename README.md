@@ -179,7 +179,7 @@ docker compose -f examples/compose/docker-compose.yaml up --build
 * Prometheus: <http://127.0.0.1:9090>
 * Grafana: <http://127.0.0.1:3000> as an anonymous viewer. The image's admin user is unchanged.
 
-The Prometheus job name is `zvm-otel-exporter`, which is what `ZvmExporterProcessDown` matches. Events are enabled. The fixture does not change, so the first scrapes are a baseline and no guest logon or logoff is expected. `vmcp` is off, so paging and spool panels stay empty. Ports listen on `127.0.0.1` only.
+The Prometheus job name is `zvm-otel-exporter`, which is what `ZvmExporterProcessDown` matches. Events are enabled. The fixture does not change, so the first scrapes are a baseline and no guest logon or logoff is expected. `vmcp` is off. Paging and spool panels show the fixture's Feilong host-info totals (the fields from feilong#995). Ports listen on `127.0.0.1` only.
 
 ### systemd
 
@@ -337,16 +337,18 @@ NIC series also carry `network.interface.name` (the virtual device) and `zvm.vsw
 
 ### Paging, spool, and system CPU (`vmcp`, off by default)
 
-These series are the parity path for the 2017 paging, spool, and system CPU metrics. They come from three local CP commands, not from Feilong. See Performance impact for the command budget and privilege classes.
+These series are the parity path for the 2017 paging, spool, and system CPU metrics. They come from three local CP commands. See Performance impact for the command budget and privilege classes.
+
+Paging and spool totals can also come from Feilong. Feilong with [feilong#995](https://github.com/openmainframeproject/feilong/pull/995), which is merged and planned for Feilong 1.6.7, runs `QUERY ALLOC PAGE` and `QUERY ALLOC SPOOL` itself and adds `paging_total`, `paging_used`, `spool_total`, and `spool_used` to `GET /host`. When those fields are numbers, the exporter publishes `zvm.paging.*` and `zvm.spool.*` from them, without enabling vmcp. When vmcp is also enabled, Feilong's totals win and vmcp's are dropped for that scrape, so a host never has two values for one series; `zvm.paging.rate` and the system CPU series still come from vmcp. When the fields are null or absent (an older Feilong, `use_smapi` left True, or the Feilong guest lacks class D), vmcp's totals are used. If Feilong stops answering, fresh vmcp totals replace the ones carried over from it. Feilong caches the result for `[monitor] cache_interval` (default 300 seconds), so with the default `scrape_interval` of 60 seconds the Feilong totals change at most every five minutes. Utilization is used divided by allocated on both paths, not Feilong's rounded `paging_percent_used`.
 
 | Metric | Type | Source | Meaning |
 | --- | --- | --- | --- |
-| `zvm.paging.allocated` | gauge | `QUERY ALLOC PAGE` | Pages allocated to paging. Parity with `zvm_page_allocated_total`. |
-| `zvm.paging.used` | gauge | `QUERY ALLOC PAGE` | Pages in use. Parity with `zvm_page_used_total`. |
+| `zvm.paging.allocated` | gauge | `QUERY ALLOC PAGE` (Feilong or vmcp) | Pages allocated to paging. Parity with `zvm_page_allocated_total`. |
+| `zvm.paging.used` | gauge | `QUERY ALLOC PAGE` (Feilong or vmcp) | Pages in use. Parity with `zvm_page_used_total`. |
 | `zvm.paging.utilization` | gauge | allocated and used | Used divided by allocated, from 0 to 1. |
 | `zvm.paging.rate` | gauge | `INDICATE LOAD` | Instantaneous `PAGING-n/SEC`, in pages per second. |
-| `zvm.spool.allocated` | gauge | `QUERY ALLOC SPOOL` | Pages allocated to spool. Parity with `zvm_spool_allocated_total`. |
-| `zvm.spool.used` | gauge | `QUERY ALLOC SPOOL` | Pages in use. Parity with `zvm_spool_used_total`. |
+| `zvm.spool.allocated` | gauge | `QUERY ALLOC SPOOL` (Feilong or vmcp) | Pages allocated to spool. Parity with `zvm_spool_allocated_total`. |
+| `zvm.spool.used` | gauge | `QUERY ALLOC SPOOL` (Feilong or vmcp) | Pages in use. Parity with `zvm_spool_used_total`. |
 | `zvm.spool.utilization` | gauge | allocated and used | Used divided by allocated, from 0 to 1. |
 | `zvm.system.cpu.utilization` | gauge | `INDICATE LOAD` `AVGPROC` | System CPU utilization from 0 to 1. Parity with `zvm_system_cpu_in_use`. |
 | `zvm.system.cpu.count` | gauge | the count after `AVGPROC` | Processors `INDICATE LOAD` reports. This is not Feilong's `zvm.host.cpu.count`. |
@@ -379,7 +381,7 @@ The collector is off by default. Turn it on only on a Linux on Z guest that is a
 
 Each command runs at most once per `vmcp.interval` (default 60 seconds), on its own schedule. Values below 30 seconds are rejected. Each command has its own hard subprocess timeout (default 5 seconds, maximum 10). Each stream is read only up to 64 KiB. A command that writes more than that is killed, reaped, and counted as a failure of that command, so a huge reply cannot be buffered in memory. An HCP message with severity E rejects the output even when a SUMMARY line is mixed in. There is no per-guest CP command, no extra thread, no queue, and no CP Monitor or MONWRITE. The command list is fixed; the config cannot pass an arbitrary CP command.
 
-If a command is missing, times out, is rejected, or cannot be parsed, its series are dropped and its next run waits `interval * 2^n`, capped at 15 minutes, where n is its failure streak. The other commands keep their normal interval, so a missing class D privilege does not slow `INDICATE LOAD`. A successful run resets that command's wait to the normal interval and publishes its series again. The exporter does not serve a failed command's previous values: a missing series together with `zvm.vmcp.up` = 0 is the signal. `zvm.vmcp.cache_age` is computed when the snapshot is read, from the monotonic timestamp of the oldest command result, so it climbs between refreshes without another command.
+If a command is missing, times out, is rejected, or cannot be parsed, its series are dropped and its next run waits `interval * 2^n`, capped at 15 minutes, where n is its failure streak. The other commands keep their normal interval, so a missing class D privilege does not slow `INDICATE LOAD`. A successful run resets that command's wait to the normal interval and publishes its series again. The exporter does not serve a failed command's previous values: a missing series together with `zvm.vmcp.up` = 0 is the signal. Paging and spool totals that Feilong supplies stay published. `zvm.vmcp.cache_age` is computed when the snapshot is read, from the monotonic timestamp of the oldest command result, so it climbs between refreshes without another command.
 
 Worst case on a healthy system: three short CP queries a minute, each normally well under a second. The timeout budget is 15 seconds and is spent only if `vmcp` hangs. That is the whole z/VM cost of this collector.
 
@@ -409,15 +411,15 @@ The fixtures are the examples in the z/VM 7.3 performance snapshot, an older `IN
 
 ## Gaps relative to the 2017 exporter
 
-Feilong's read API does not expose everything xCAT's SMAPI queries did. The exporter does not invent zeros for a source it cannot see. Paging, spool, and the system CPU ratio are restored only by the optional vmcp collector.
+Feilong's read API does not expose everything xCAT's SMAPI queries did. The exporter does not invent zeros for a source it cannot see. Paging and spool are restored by Feilong host info when the Feilong you run includes feilong#995 (planned for 1.6.7) and has `use_smapi` set to False, or by the optional vmcp collector. The system CPU ratio is restored only by vmcp.
 
 | 2017 metric | Status |
 | --- | --- |
 | `zvm_system_cpu_count` | Replaced by `zvm.host.cpu.count` from Feilong, and by `zvm.system.cpu.count` from `INDICATE LOAD` when vmcp is enabled. |
 | `zvm_system_memory_total`, `zvm_system_memory_in_use` | Replaced by `zvm.host.memory.limit` and `zvm.host.memory.usage`, in bytes. |
 | `zvm_disk_space_total`, `zvm_disk_space_free`, `zvm_disk_status` | Partial. Pool totals are in bytes after Feilong's whole-gigabyte rounding. Per-volume free space is in directory-manager units, not bytes, and there is no online/offline status bit. |
-| `zvm_page_allocated_total`, `zvm_page_used_total` | Feilong still has no paging API. `zvm.paging.allocated` and `zvm.paging.used` restore the totals when the vmcp collector is enabled. |
-| `zvm_spool_allocated_total`, `zvm_spool_used_total` | Feilong still has no spool API. `zvm.spool.allocated` and `zvm.spool.used` restore the totals when the vmcp collector is enabled. |
+| `zvm_page_allocated_total`, `zvm_page_used_total` | `zvm.paging.allocated` and `zvm.paging.used`, from Feilong host info with feilong#995, or from the vmcp collector. |
+| `zvm_spool_allocated_total`, `zvm_spool_used_total` | `zvm.spool.allocated` and `zvm.spool.used`, from Feilong host info with feilong#995, or from the vmcp collector. |
 | `zvm_system_cpu_in_use` | Not available from Feilong. `zvm.system.cpu.utilization` is `INDICATE LOAD` `AVGPROC` when vmcp is enabled. `zvm.host.cpu.used` remains a CPU count. |
 
 Other limits found while reading Feilong 1.6:
@@ -491,7 +493,7 @@ The mock server and fixture live in `src/zvm_otel_exporter/mock.py` and `src/zvm
 
 * Run the exporter against a real Feilong and z/VM pair. Compare `GET /host`, `GET /host/diskpool?details=true`, and `GET /guests/stats` with the conversions in this README, especially disk-pool gigabytes, guest `total_memory`, and `max_cpu_limit`.
 * Propose the project to the Open Mainframe Project as a repository next to Feilong, with a maintainer from the Feilong or z/VM community.
-* Ask Feilong for the gaps that block parity with the 2017 exporter: paging allocation, spool allocation, and a system CPU utilization figure (or the rest of the monitor sample buckets). A batched power-state route would also remove one request per guest.
+* Ask Feilong for the remaining gaps that block parity with the 2017 exporter: a system CPU utilization figure (or the rest of the monitor sample buckets). Paging and spool allocation were added by feilong#995. A batched power-state route would also remove one request per guest.
 * Add a recording of a live scrape to the docs once a z/VM system is available.
 
 ## License

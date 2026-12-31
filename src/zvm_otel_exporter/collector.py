@@ -103,7 +103,7 @@ class Collector:
         if self.vmcp is not None:
             host = self.host_name or self.config.vmcp.host_name or "local"
             reading = self.vmcp.collect(host)
-            fresh.extend(reading.samples)
+            fresh.extend(_without_feilong_alloc(reading.samples, fresh))
             vmcp_ok = reading.ok
         info = identity_sample(self.identity.observe(discovered_from_samples(fresh)))
         if info is not None:
@@ -402,6 +402,28 @@ class Collector:
             )
             return ordered[:limit]
         return ordered
+
+
+_ALLOC_PREFIXES = ("zvm.paging", "zvm.spool")
+_ALLOC_SUFFIXES = (".allocated", ".used", ".utilization")
+
+
+def _without_feilong_alloc(vmcp: tuple[Sample, ...], fresh: list[Sample]) -> list[Sample]:
+    """Drop vmcp paging or spool totals when Feilong host info already has them.
+
+    Feilong's QUERY ALLOC totals win so one host never has two values for the
+    same series. ``zvm.paging.rate`` (INDICATE LOAD) always comes from vmcp.
+    """
+
+    from_feilong = {
+        prefix
+        for prefix in _ALLOC_PREFIXES
+        if any(sample.name == f"{prefix}.allocated" for sample in fresh)
+    }
+    if not from_feilong:
+        return list(vmcp)
+    dropped = {prefix + suffix for prefix in from_feilong for suffix in _ALLOC_SUFFIXES}
+    return [sample for sample in vmcp if sample.name not in dropped]
 
 
 def _merge_ids(managed: list[str] | None, host_guests: list[str] | None) -> list[str]:

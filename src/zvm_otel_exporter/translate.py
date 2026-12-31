@@ -13,6 +13,9 @@ Conversions documented here are part of the exporter contract:
   API. The published sample is the same magnitude as the kibibyte fields, so
   they are converted as kibibytes.
 * CPU times are microseconds and are converted to seconds.
+* Host paging_* and spool_* counts are 4 KiB pages, published as pages.
+  Feilong adds them to GET /host when it runs QUERY ALLOC itself
+  (openmainframeproject/feilong#995); null or absent means not collected.
 """
 
 from __future__ import annotations
@@ -103,7 +106,31 @@ def host_samples(output: Mapping[str, object]) -> tuple[str, list[Sample]]:
     _add(samples, "zvm.host.disk.limit", output.get("disk_total"), base, _GIB)
     _add(samples, "zvm.host.disk.usage", output.get("disk_used"), base, _GIB)
     _add(samples, "zvm.host.disk.available", output.get("disk_available"), base, _GIB)
+    samples.extend(alloc_samples("zvm.paging", output, "paging", base))
+    samples.extend(alloc_samples("zvm.spool", output, "spool", base))
     return host, samples
+
+
+def alloc_samples(
+    prefix: str, output: Mapping[str, object], field: str, attributes: Mapping[str, str]
+) -> list[Sample]:
+    """Paging or spool totals from Feilong host info, or nothing when not collected.
+
+    Utilization is used divided by total, as on the vmcp path, not Feilong's
+    rounded ``*_percent_used``.
+    """
+
+    total = number(output.get(f"{field}_total"))
+    used = number(output.get(f"{field}_used"))
+    if total is None or used is None or total < 0 or used < 0:
+        return []
+    samples = [
+        Sample(f"{prefix}.allocated", total, dict(attributes)),
+        Sample(f"{prefix}.used", used, dict(attributes)),
+    ]
+    if total > 0:
+        samples.append(Sample(f"{prefix}.utilization", min(1.0, used / total), dict(attributes)))
+    return samples
 
 
 def version_samples(output: object) -> list[Sample]:

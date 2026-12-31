@@ -43,7 +43,7 @@ groups:
           severity: warning
         annotations:
           summary: vmcp commands are failing
-          description: At least one vmcp command failed on its last run. Its series (paging, spool, or system CPU) are missing until it succeeds. Privilege class D is required for QUERY ALLOC.
+          description: At least one vmcp command failed on its last run. Its series (paging, spool, or system CPU) are missing until it succeeds, except paging and spool totals that Feilong supplies. Privilege class D is required for QUERY ALLOC.
       - alert: ZvmVmcpCacheStale
         expr: zvm_vmcp_cache_age_seconds > 900
         for: 10m

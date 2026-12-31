@@ -580,3 +580,64 @@ def test_large_and_decimal_suffixes() -> None:
     parsed = parse_alloc("SUMMARY 2T 1.5G 75%\n")
     assert parsed is not None
     assert (parsed.allocated, parsed.used) == (2 * 1024**4, int(1.5 * 1024**3))
+
+
+def _collect_with_vmcp(mock_feilong):
+    config = make_config(mock_feilong.url)
+    config.vmcp.enabled = True
+    source = VmcpSource(config.vmcp, runner=FakeRunner(_outputs()), clock=Clock())
+    client = FeilongClient(config.feilong, config.secrets())
+    try:
+        return Collector(client, config, vmcp=source).collect()
+    finally:
+        client.close()
+
+
+def test_feilong_alloc_totals_win_over_vmcp(mock_feilong) -> None:
+    host = mock_feilong.fixture["host"]
+    snapshot = _collect_with_vmcp(mock_feilong)
+    assert sample_values(snapshot, "zvm.paging.allocated") == [host["paging_total"]]
+    assert sample_values(snapshot, "zvm.paging.used") == [host["paging_used"]]
+    assert len(sample_values(snapshot, "zvm.paging.utilization")) == 1
+    assert sample_values(snapshot, "zvm.spool.used") == [host["spool_used"]]
+    # INDICATE LOAD stays on vmcp.
+    assert sample_values(snapshot, "zvm.paging.rate") == [6]
+    assert sample_values(snapshot, "zvm.system.cpu.utilization") == [0.61]
+
+
+def test_vmcp_alloc_totals_used_when_feilong_fields_are_null(mock_feilong) -> None:
+    host = mock_feilong.fixture["host"]
+    host["paging_total"] = None
+    host["paging_used"] = None
+    snapshot = _collect_with_vmcp(mock_feilong)
+    # Paging falls back to vmcp; spool still comes from Feilong.
+    assert sample_values(snapshot, "zvm.paging.used") == [14812]
+    assert sample_values(snapshot, "zvm.spool.used") == [host["spool_used"]]
+
+
+def test_vmcp_totals_replace_stale_feilong_totals(mock_feilong) -> None:
+    config = make_config(mock_feilong.url)
+    config.vmcp.enabled = True
+    clock = Clock()
+    runner = FakeRunner(_outputs())
+    source = VmcpSource(config.vmcp, runner=runner, clock=clock)
+    client = FeilongClient(config.feilong, config.secrets())
+    host = mock_feilong.fixture["host"]
+    try:
+        collector = Collector(client, config, vmcp=source)
+        assert sample_values(collector.collect(), "zvm.paging.used") == [host["paging_used"]]
+        client.close()
+        collector.client = FeilongClient(make_config("http://127.0.0.1:9").feilong, [])
+        runner.fail = {"SPOOL"}
+        clock.now += 60
+        down = collector.collect()
+    finally:
+        client.close()
+        collector.client.close()
+    assert sample_values(down, "zvm.exporter.up") == [0]
+    assert sample_values(down, "zvm.exporter.scrape.stale") == [1]
+    # Each series has one value: fresh from vmcp, or carried over from Feilong.
+    assert sample_values(down, "zvm.paging.allocated") != [host["paging_total"]]
+    assert sample_values(down, "zvm.paging.used") == [14812]
+    assert len(sample_values(down, "zvm.paging.utilization")) == 1
+    assert sample_values(down, "zvm.spool.used") == [host["spool_used"]]
