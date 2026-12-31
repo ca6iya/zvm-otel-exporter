@@ -10,4 +10,9 @@ publish = false
 name = "zvm-agent"
 path = "src/main.rs"
 
+[[bench]]
+name = "serialize"
+harness = false
+
 [dependencies]
+native-tls = { version = "=0.2.12", features = ["alpn"] }

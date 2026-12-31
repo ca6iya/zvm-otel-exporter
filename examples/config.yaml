@@ -33,6 +33,7 @@ vmcp:
 server:
   listen: 0.0.0.0
   port: 9110
+  # metrics_format: openmetrics
 
 scrape_interval: 60
 
@@ -45,7 +46,21 @@ otlp:
   protocol: grpc
   insecure: true
   timeout: 10
+  # ca_file: /etc/zvm-exporter/collector-ca.pem
+  # Oldest batches are dropped when the queue is full. Delays are seconds.
+  queue_size: 8
+  backoff_initial: 1
+  backoff_max: 60
+  # Read the token from the environment, or from a file that can be rotated.
+  # The value is not stored in this file.
+  # headers:
+  #   Authorization: bearer-env:ZVM_EXPORTER_OTLP_BEARER
+  #   Authorization: bearer-file:/etc/zvm-exporter/otlp.token
   headers: {}
+
+# Drop guest, device, and volume series beyond this many samples. The default is
+# 20000. Versions before this option refuse a file that sets it.
+# max_series: 20000
 
 collectors:
   host: true

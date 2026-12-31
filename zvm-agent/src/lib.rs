@@ -7,11 +7,17 @@
 //! optional monitor fixture are aggregated here and exported as OTLP.
 //! Feilong, SMAPI, and `/dev/monreader` are not called.
 
+pub mod config;
 pub mod contract;
 pub mod error;
+pub mod grpc;
+pub mod health;
+pub mod histogram;
 pub mod hypfs;
 pub mod monitor;
 pub mod otlp;
 pub mod procfs;
+pub mod queue;
+pub mod signals;
 pub mod snapshot;
 pub mod sysinfo;

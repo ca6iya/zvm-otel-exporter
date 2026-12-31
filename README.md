@@ -16,7 +16,7 @@ This is a successor to [zvm_exporter](https://github.com/zvmexporter/zvm_exporte
 
 It has been tested against a fixture Feilong server. It has not yet been run against a live z/VM system. Treat the unit conversions in the metrics table as a contract to confirm on real hardware.
 
-[`zvm-agent/`](zvm-agent/README.md) is a separate process for the in-guest path. It reads `/proc`, `/proc/sysinfo`, and s390 hypfs, and it can export a monitor fixture. It does not replace the Feilong scrape, and it does not open `/dev/monreader`. `zvm.linux.cpu.time` (Linux `/proc/stat`, including steal) and `zvm.monitor.guest.cpu.time` (the fixture) are different series from `zvm.guest.cpu.time` below.
+[`zvm-agent/`](zvm-agent/README.md) is a separate process for the in-guest path. It reads `/proc`, `/proc/sysinfo`, and s390 hypfs, and it can export a monitor fixture or synthetic CP Monitor frames (system, processor, storage, user, and DASD). It does not replace the Feilong scrape, and it does not open `/dev/monreader`. `zvm.linux.cpu.time` (Linux `/proc/stat`, including steal) and `zvm.monitor.guest.cpu.time` (the fixture) are different series from `zvm.guest.cpu.time` below. Frame metrics such as `zvm.monitor.system.cpu.utilization` and `zvm.monitor.paging.rate` are also separate from the vmcp series of the same ideas.
 
 ## System identity
 
@@ -109,8 +109,9 @@ flowchart LR
 One process scrapes on an interval and keeps the latest snapshot in memory. `/metrics` renders that snapshot. A scrape never starts a new Feilong or CP collection of its own. An optional `vmcp` collector, off by default, adds paging, spool, and system CPU from the local Linux on Z guest.
 
 * The Prometheus registry renders that snapshot when something scrapes `/metrics`. The default listen port is 9110, matching the old exporter.
-* When OTLP is enabled, observable instruments read the same snapshot and a periodic reader exports them.
-* If Feilong cannot be reached, the process stays up, `/metrics` and `/health` still answer, `zvm.exporter.up` is 0, and the previous z/VM series stay available with `zvm.exporter.scrape.stale` set to 1.
+* When OTLP is enabled, observable instruments read the same snapshot and a periodic reader exports them. Each export is accepted into a bounded queue (default 8 batches, `otlp.queue_size`). A collector that does not accept a batch stays in the queue and is retried with exponential backoff (`otlp.backoff_initial`, `otlp.backoff_max`). A full queue drops the oldest batch. A batch the collector refuses for good (for example HTTP 400 or 401, or gRPC `INVALID_ARGUMENT`) is logged and dropped, so later batches still go out. `SIGTERM` and `SIGINT` flush the queue within the shutdown budget. Batches still queued when that budget expires are dropped and logged. Every dropped sample is counted on `zvm_exporter_samples_dropped_total`; the log line is the last word at shutdown, because the endpoint is already closed then.
+* `/healthz` is a liveness check on the Prometheus port, so it is served only when Prometheus is enabled. It stays up when Feilong is down. `/metrics` also publishes `zvm_exporter_samples_exported_total`, `zvm_exporter_samples_dropped_total`, and `zvm_exporter_buffer_depth`. Scrape duration is the existing `zvm_exporter_scrape_duration_seconds` series.
+* If Feilong cannot be reached, the process stays up, `/metrics`, `/health`, and `/healthz` still answer when Prometheus is enabled, `zvm.exporter.up` is 0, and the previous z/VM series stay available with `zvm.exporter.scrape.stale` set to 1.
 
 Feilong authentication is the admin-token flow. `POST /token` sends the long-lived token from `/etc/zvmsdk/token.dat` in the `X-Admin-Token` header. Feilong returns a session token in `X-Auth-Token`. The exporter caches that session token and exchanges a new one after a single HTTP 401. Set `auth: none` only when the Feilong server has token checks disabled.
 
@@ -218,6 +219,8 @@ Precedence is the YAML file, then environment variables, then CLI flags. A later
 | OTLP endpoint | `--otlp-endpoint` | `ZVM_EXPORTER_OTLP_ENDPOINT` | required when OTLP is on |
 | OTLP protocol | `--otlp-protocol grpc\|http` | `ZVM_EXPORTER_OTLP_PROTOCOL` | `grpc` |
 | OTLP headers | `--otlp-header Key=Value` | `ZVM_EXPORTER_OTLP_HEADERS` | none |
+| OTLP CA bundle | `--otlp-ca-file` | `ZVM_EXPORTER_OTLP_CA_FILE` | system trust |
+| OTLP timeout | `--otlp-timeout` | `ZVM_EXPORTER_OTLP_TIMEOUT` | 10 seconds, maximum 3600 |
 | OTLP insecure | `--otlp-insecure` | `ZVM_EXPORTER_OTLP_INSECURE` | `false` |
 | Log level | `--log-level` | `ZVM_EXPORTER_LOG_LEVEL` | `INFO` |
 | Feilong collection | `--feilong` / `--no-feilong` | `ZVM_EXPORTER_FEILONG_ENABLED` | `true` |
@@ -228,7 +231,7 @@ Precedence is the YAML file, then environment variables, then CLI flags. A later
 | vmcp timeout | `--vmcp-timeout` | `ZVM_EXPORTER_VMCP_TIMEOUT` | 5 seconds, maximum 10 |
 | vmcp host label | `--vmcp-host-name` | `ZVM_EXPORTER_VMCP_HOST_NAME` | Feilong host name, else `local` |
 
-`ZVM_EXPORTER_OTLP_HEADERS` is either a JSON object or comma-separated `Key=Value` pairs. Use JSON when a value contains a comma. Each collector can be toggled with `ZVM_EXPORTER_COLLECTOR_<NAME>`, for example `ZVM_EXPORTER_COLLECTOR_PCIF=true`.
+`ZVM_EXPORTER_OTLP_HEADERS` is either a JSON object or comma-separated `Key=Value` pairs. Use JSON when a value contains a comma. A value of `bearer-env:VARIABLE` sends `Bearer` plus the current value of that variable, `bearer-file:PATH` reads that file on every export, and `env:VARIABLE` sends the variable unchanged. The token stays out of the config file. `SIGHUP` reads the config file again and applies the header list, the timeout, and the CA bundle on the next export. Replacing the CA file has no effect until then. A new endpoint, protocol, or `insecure` value needs a restart; a reload with one is refused as a whole and logged, because its headers may hold a token for the new collector only. A file that does not parse leaves the running exporter in place. An export that has already started finishes with the settings it began with, except that header variables are read for every request, including retries. An HTTP redirect from the collector is not followed: the batch is dropped and counted, so set the final address as the endpoint. gRPC header names are lowercased. `--validate-config` checks syntax, CA bundles, and bearer token files. `--dump-schema` prints the JSON metric catalog. `max_series` (default 20000) caps guest, device, and volume series; other series are always kept and do not count. When the cap is reached, guests are left out in user id order, and a warning gives the number of omitted samples. `server.metrics_format: openmetrics` serves `/metrics` as OpenMetrics unless the client asks for plain text. Each collector can be toggled with `ZVM_EXPORTER_COLLECTOR_<NAME>`, for example `ZVM_EXPORTER_COLLECTOR_PCIF=true`.
 
 Disk pool names use Feilong's `TYPE:name` form, such as `ECKD:eckdpool1`. With an empty list the exporter calls `GET /host/diskpool` once and lets Feilong use the pool from its own configuration. The `zvm.disk.pool` label is the name you configured, or the pool name embedded in a details response, or `default` when neither is present.
 
@@ -438,7 +441,7 @@ zvm-otel-exporter \
   --otlp-endpoint http://otel-collector:4317
 ```
 
-An `http://` gRPC endpoint is exported without TLS. Use an `https://` endpoint for a collector that presents a certificate, and set `ZVM_EXPORTER_OTLP_INSECURE=false`.
+An `http://` gRPC endpoint is exported without TLS. Use an `https://` endpoint for a collector that presents a certificate, and set `ZVM_EXPORTER_OTLP_INSECURE=false`. `otlp.ca_file` or `--otlp-ca-file` is the PEM bundle used to verify that certificate for both gRPC and HTTP.
 
 For OTLP/HTTP, a base URL such as `http://otel-collector:4318` is sent to `http://otel-collector:4318/v1/metrics`. A URL that already ends in `/v1/metrics` is left alone.
 
