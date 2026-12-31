@@ -1,0 +1,18 @@
+[package]
+name = "zvm-agent"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "In-process z/Linux reader and monitor-fixture aggregator for z/VM metrics"
+publish = false
+
+[[bin]]
+name = "zvm-agent"
+path = "src/main.rs"
+
+[[bench]]
+name = "serialize"
+harness = false
+
+[dependencies]
+native-tls = { version = "=0.2.12", features = ["alpn"] }

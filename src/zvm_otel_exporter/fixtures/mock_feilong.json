@@ -30,7 +30,64 @@
     "hypervisor_hostname": "OPNSTK2",
     "hypervisor_version": 640,
     "disk_used": 566,
-    "memory_mb_used": 0.0
+    "memory_mb_used": 0.0,
+    "paging_total": 1802880,
+    "paging_used": 360576,
+    "paging_available": 1442304,
+    "paging_percent_used": 20,
+    "paging_volumes": [
+      {
+        "volid": "PAG001",
+        "rdev": "1100",
+        "extent_start": 1,
+        "extent_end": 5008,
+        "total": 901440,
+        "used": 180288,
+        "high": 200000,
+        "percent_used": 20,
+        "draining": false,
+        "active": false,
+        "dump": false,
+        "shared": false,
+        "not_found": false
+      },
+      {
+        "volid": "PAG002",
+        "rdev": "1101",
+        "extent_start": 1,
+        "extent_end": 5008,
+        "total": 901440,
+        "used": 180288,
+        "high": 190000,
+        "percent_used": 20,
+        "draining": false,
+        "active": false,
+        "dump": false,
+        "shared": false,
+        "not_found": false
+      }
+    ],
+    "spool_total": 600840,
+    "spool_used": 60084,
+    "spool_available": 540756,
+    "spool_percent_used": 10,
+    "spool_volumes": [
+      {
+        "volid": "SPL001",
+        "rdev": "1200",
+        "extent_start": 1,
+        "extent_end": 3338,
+        "total": 600840,
+        "used": 60084,
+        "high": 61000,
+        "percent_used": 10,
+        "draining": false,
+        "active": false,
+        "dump": false,
+        "shared": false,
+        "not_found": false
+      }
+    ]
   },
   "diskpool": {
     "summary": {

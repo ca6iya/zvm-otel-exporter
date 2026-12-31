@@ -23,7 +23,7 @@ Pull requests whose commits lack the trailer fail the DCO workflow. Do not use a
 
 ## Development
 
-Python 3.11 or newer is required. A z/VM system is not required.
+Python 3.11 or newer is required. A z/VM system is not required. The in-process reader in `zvm-agent/` is Rust: `cargo test --manifest-path zvm-agent/Cargo.toml`.
 
 ```bash
 python -m pip install -e ".[dev]"
@@ -73,7 +73,8 @@ collector without updating the performance limits in the README.
 ## Pull requests
 
 GitHub Actions runs Ruff and pytest on Python 3.11 and 3.12, checks alert
-rules with promtool, and checks `Signed-off-by` on each commit. Please keep
+rules with promtool, rejects tracked files that contain workstation-specific
+host paths or addresses, and checks `Signed-off-by` on each commit. Please keep
 those workflows green. How to run the alert tests locally is in
 [Testing the alert rules](docs/dashboards.md#testing-the-alert-rules). Describe
 how you tested the change. Live z/VM results are welcome and should name the

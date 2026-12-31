@@ -7,7 +7,7 @@ This pack is a thin view over the exporter plus Linux guest metrics you already 
 | Source | Metrics used here | Required |
 | --- | --- | --- |
 | This exporter, Feilong | `zvm_exporter_up`, `zvm_system_info`, `zvm_host_memory_usage_bytes`, `zvm_host_memory_limit_bytes`, `zvm_guest_cpu_time_seconds_total`, `zvm_guest_cpu_count_cpus`, `zvm_guest_memory_usage_bytes`, `zvm_guest_memory_limit_bytes`, `zvm_guest_memory_total_bytes`, `zvm_smapi_healthy` | Feilong URL. Guest series need the guests collector. |
-| This exporter, vmcp | `zvm_system_cpu_utilization`, `zvm_paging_utilization`, `zvm_spool_utilization`, `zvm_vmcp_up`, `zvm_vmcp_cache_age_seconds`, `zvm_vmcp_command_duration_seconds`, `zvm_vmcp_consecutive_failures` | `vmcp` enabled on a Linux on Z guest with class D and class G. Panels stay empty when it is off. |
+| This exporter, vmcp | `zvm_system_cpu_utilization`, `zvm_paging_utilization`, `zvm_spool_utilization`, `zvm_vmcp_up`, `zvm_vmcp_cache_age_seconds`, `zvm_vmcp_command_duration_seconds`, `zvm_vmcp_consecutive_failures` | `vmcp` enabled on a Linux on Z guest with class D and class G. Panels stay empty when it is off, except paging and spool when Feilong's host info includes them (feilong#995). |
 | node_exporter on Linux guests | `node_cpu_seconds_total`, `node_load1`, `node_memory_MemAvailable_bytes`, `node_memory_MemTotal_bytes`, `node_uname_info` | Grafana diagnosis and the steal alerts. Not used by the exporter. |
 | Dynatrace OneAgent | `builtin:host.cpu.steal`, `builtin:host.cpu.usage` | Dynatrace diagnosis tile and the steal metric event. Confirm the keys in your tenant. |
 
@@ -75,7 +75,7 @@ JSON dashboard files have no SPDX line because JSON comments are not valid. The 
 | ZvmVmcpDown | warning | 15m | `zvm_vmcp_up == 0` |
 | ZvmVmcpCacheStale | warning | 10m | cache age above 15 minutes |
 | ZvmVmcpFailures | warning | 15m | more than two consecutive vmcp failures |
-| ZvmVmcpSlow | warning | 15m | command pass longer than 10 seconds |
+| ZvmVmcpSlow | warning | 15m | last runs of the three commands longer than 10 seconds together |
 | ZvmCpuHigh | warning | 15m | system CPU above 85 percent |
 | ZvmCpuCritical | critical | 15m | system CPU above 95 percent |
 | ZvmLinuxStealHigh | warning | 15m | steal above 10 percent |

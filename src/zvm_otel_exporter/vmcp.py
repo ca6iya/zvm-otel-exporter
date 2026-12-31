@@ -3,7 +3,9 @@
 
 """Local z/VM paging, spool, and system CPU via the ``vmcp`` command.
 
-Three CP commands run, sequentially, at most once per ``vmcp.interval``:
+Three CP commands run, sequentially, each at most once per ``vmcp.interval``.
+Each command has its own schedule: one that fails backs off on its own and
+the others keep their interval.
 
 * ``QUERY ALLOC PAGE`` (privilege class D)
 * ``QUERY ALLOC SPOOL`` (privilege class D)
@@ -44,9 +46,20 @@ _COMMANDS = (
     ("load", _LOAD_COMMAND),
 )
 
-_SCALED = re.compile(r"(\d+)([KMG])?", re.IGNORECASE)
-_VOLID = re.compile(r"[A-Z0-9]{1,6}\Z", re.IGNORECASE)
+# QUERY ALLOC parsing follows Feilong's parser (openmainframeproject/feilong#995)
+# so both report the same totals. CP abbreviates large counts with a suffix
+# (4890K) and rounds them; the base is 1024.
+_NO_RESULT = {
+    "page": "paging totals",
+    "spool": "spool totals",
+    "load": "AVGPROC value",
+}
+_ALLOC_SUFFIX = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4, "P": 1024**5}
+_ALLOC_COUNT = re.compile(r"(\d+(?:\.\d+)?)([KMGTP])?\Z", re.IGNORECASE)
+_VOLID = re.compile(r"[A-Z0-9@#$]{1,6}\Z", re.IGNORECASE)
 _RDEV = re.compile(r"[0-9A-F]{1,4}\Z", re.IGNORECASE)
+_ALLOC_FLAGS = frozenset({"DR", "D", "ACT", "DUMP", "SHARED"})
+_ALLOC_TOTAL_LINES = frozenset({"SUMMARY", "USABLE", "DRAINING"})
 _AVGPROC = re.compile(
     r"AVGPROC\s*-\s*(\d+(?:\.\d+)?)\s*%(?:\s+(\d+))?",
     re.IGNORECASE,
@@ -74,6 +87,32 @@ class CommandResult:
 class AllocStats:
     allocated: int
     used: int
+
+
+@dataclass(frozen=True)
+class _AllocCount:
+    value: int
+    exact: bool
+    unit: int
+
+
+@dataclass(frozen=True)
+class _AllocExtent:
+    total: _AllocCount | None
+    used: _AllocCount | None
+    shared: bool
+    not_found: bool
+
+
+@dataclass
+class _CommandState:
+    """Schedule and health of one vmcp command."""
+
+    next_run: float = 0.0
+    last_run: float = 0.0
+    duration: float = 0.0
+    failures: int = 0
+    ok: bool = False
 
 
 @dataclass(frozen=True)
@@ -135,22 +174,24 @@ class VmcpSource:
         self._runner = runner or SubprocessRunner(config.command)
         self._clock = clock or time.monotonic
         self._lock = threading.Lock()
-        self._next_run = 0.0
-        self._last_run = 0.0
-        self._duration = 0.0
-        self._failures = 0
-        self._ok = False
+        self._states = {name: _CommandState() for name, _args in _COMMANDS}
         self._page: AllocStats | None = None
         self._spool: AllocStats | None = None
         self._load: LoadStats | None = None
 
     @property
     def cached_at(self) -> float | None:
-        """Monotonic time of the last command pass, or None before the first pass."""
+        """Monotonic time of the oldest command result, or None before every command ran.
 
-        if self._last_run <= 0:
+        Each command has its own schedule, so this is the last run of the
+        command that ran longest ago, and ``zvm.vmcp.cache_age`` is the age of
+        the oldest result.
+        """
+
+        runs = [state.last_run for state in self._states.values()]
+        if min(runs) <= 0:
             return None
-        return self._last_run
+        return min(runs)
 
     @property
     def clock(self) -> Callable[[], float]:
@@ -161,52 +202,84 @@ class VmcpSource:
         if not self._lock.acquire(blocking=False):
             return self._reading(host, now)
         try:
-            if now >= self._next_run:
+            if any(now >= state.next_run for state in self._states.values()):
                 self._refresh(now)
             return self._reading(host, now)
         finally:
             self._lock.release()
 
     def _refresh(self, now: float) -> None:
-        started = self._clock()
-        texts: dict[str, str] = {}
-        failed = False
+        """Run the commands that are due, each on its own schedule.
+
+        A command that fails, returns a CP error, or does not parse backs off
+        on its own (``interval * 2**failures``, capped), and its samples are
+        dropped until it succeeds again. The other commands keep their
+        interval, so a missing class D privilege does not slow ``INDICATE
+        LOAD``. Each wait starts when that command ends, so a slow command does
+        not shorten the interval of the next one.
+        """
+
         for name, args in _COMMANDS:
-            result = self._runner.run(args, self._config.timeout)
-            reason = _failure_reason(result)
-            if reason is None and _cp_error(result.stdout):
-                reason = "cp error"
-            if reason is not None:
-                failed = True
-                texts[name] = ""
-                log.warning("vmcp %s failed: %s", " ".join(args), reason)
+            state = self._states[name]
+            if now < state.next_run:
                 continue
-            texts[name] = result.stdout
-        self._duration = max(0.0, self._clock() - started)
-        self._page = parse_alloc(texts.get("page", ""))
-        self._spool = parse_alloc(texts.get("spool", ""))
-        self._load = parse_load(texts.get("load", ""))
-        if self._page is None and texts.get("page"):
-            failed = True
-            log.warning("vmcp QUERY ALLOC PAGE returned no paging totals")
-        if self._spool is None and texts.get("spool"):
-            failed = True
-            log.warning("vmcp QUERY ALLOC SPOOL returned no spool totals")
-        if self._load is None and texts.get("load"):
-            failed = True
-            log.warning("vmcp INDICATE LOAD returned no AVGPROC value")
-        if self._page is None or self._spool is None or self._load is None:
-            failed = True
-        self._last_run = self._clock()
-        if failed:
-            self._failures += 1
-            delay = min(self._config.interval * (2**self._failures), _BACKOFF_CAP)
-            self._next_run = now + max(delay, self._config.interval)
-            self._ok = False
-            return
-        self._failures = 0
-        self._next_run = now + self._config.interval
-        self._ok = True
+            started = self._clock()
+            ok = self._run_command(name, args)
+            state.last_run = self._clock()
+            state.duration = max(0.0, state.last_run - started)
+            if ok:
+                state.failures = 0
+                state.ok = True
+                state.next_run = state.last_run + self._config.interval
+            else:
+                state.failures += 1
+                state.ok = False
+                # Any interval is past the cap long before 10 doublings, and an
+                # unlimited power is too large for a float after 1023 failures.
+                delay = min(self._config.interval * 2 ** min(state.failures, 10), _BACKOFF_CAP)
+                state.next_run = state.last_run + max(delay, self._config.interval)
+
+    def _run_command(self, name: str, args: tuple[str, ...]) -> bool:
+        """Run one command and store its parsed result, or None on failure."""
+
+        result = self._runner.run(args, self._config.timeout)
+        reason = _failure_reason(result)
+        if reason is None and _cp_error(result.stdout):
+            reason = "cp error"
+        text = ""
+        if reason is not None:
+            log.warning("vmcp %s failed: %s", " ".join(args), reason)
+        else:
+            text = result.stdout
+        if name == "load":
+            self._load = parse_load(text)
+            parsed = self._load is not None
+        else:
+            stats = parse_alloc(text)
+            if name == "page":
+                self._page = stats
+            else:
+                self._spool = stats
+            parsed = stats is not None
+        if reason is None and not parsed:
+            log.warning("vmcp %s returned no %s", " ".join(args), _NO_RESULT[name])
+        return reason is None and parsed
+
+    @property
+    def _ok(self) -> bool:
+        return all(state.ok for state in self._states.values())
+
+    @property
+    def _failures(self) -> int:
+        return max(state.failures for state in self._states.values())
+
+    @property
+    def _duration(self) -> float:
+        return sum(state.duration for state in self._states.values())
+
+    @property
+    def _last_run(self) -> float:
+        return self.cached_at or 0.0
 
     def _reading(self, host: str, now: float) -> VmcpReading:
         label = host or self._config.host_name or "local"
@@ -239,44 +312,49 @@ class VmcpSource:
 def parse_alloc(text: str) -> AllocStats | None:
     """Parse ``QUERY ALLOC PAGE`` or ``QUERY ALLOC SPOOL``.
 
-    Volume rows are preferred when every one of them has an unscaled integer.
-    CP's SUMMARY line rounds large totals to Ki-pages (K = 1024), so the row
-    sum matches the 2017 exporter's page counts more closely. SUMMARY is the
-    fallback when the volume list is absent or already scaled.
+    Totals come from CP's SUMMARY line. When SUMMARY is abbreviated (for
+    example 4890K for 5,007,000 pages), the exact sums of the extents are
+    used instead, but only when every counted extent is exact, no extent is
+    SHARED (SUMMARY may or may not include another SSI member's spool), and
+    the sums round to SUMMARY within one suffix unit, so a line the parser
+    did not recognize cannot lower the totals. Without a SUMMARY line the
+    extents are summed, leaving out SHARED and NOT FOUND extents. These are
+    the rules of Feilong's parser, so the two sources agree.
     """
 
     if not text.strip() or _cp_error(text):
         return None
-    allocated = 0
-    used = 0
-    rows = 0
-    scaled_row = False
-    summary: tuple[int, int] | None = None
+    summary: tuple[_AllocCount, _AllocCount] | None = None
+    extents: list[_AllocExtent] = []
     for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.lower().startswith("ready"):
+        parts = raw.split()
+        if not parts:
             continue
-        if line.upper().startswith("SUMMARY"):
-            parsed = _summary_pair(line)
-            if parsed is not None:
-                summary = parsed
-            continue
-        if line.upper().startswith("USABLE"):
-            continue
-        row = _volume_row(line)
-        if row is None:
-            continue
-        rows += 1
-        allocated += row[0]
-        used += row[1]
-        scaled_row = scaled_row or row[2]
-    if rows and not scaled_row:
-        return AllocStats(allocated, used)
+        data, shared, not_found = _split_alloc_flags(parts)
+        # A row with a volume label, a device number, and six values is an
+        # extent, even on a volume labeled USABLE (a valid label).
+        if len(data) >= 8 and _VOLID.match(data[0]) and _RDEV.match(data[1]):
+            fields = data[2:8]
+        else:
+            first = parts[0].upper()
+            if first in ("EXTENT", "VOLID") or first.startswith("-"):
+                continue
+            if first in _ALLOC_TOTAL_LINES:
+                if first == "SUMMARY" and summary is None:
+                    summary = _summary_counts(parts[1:])
+                continue
+            # A continuation line repeats no volid or rdev.
+            if len(data) < 6 or _alloc_count(data[0]) is None:
+                continue
+            fields = data[0:6]
+        extents.append(
+            _AllocExtent(_alloc_count(fields[2]), _alloc_count(fields[3]), shared, not_found)
+        )
     if summary is not None:
-        return AllocStats(*summary)
-    if rows:
-        return AllocStats(allocated, used)
-    return None
+        total, used = summary
+        exact = _exact_extent_sums(extents, total, used)
+        return exact if exact is not None else AllocStats(total.value, used.value)
+    return _sum_extents(extents)
 
 
 def parse_load(text: str) -> LoadStats | None:
@@ -307,37 +385,97 @@ def _alloc_samples(prefix: str, stats: AllocStats, attributes: dict[str, str]) -
     return samples
 
 
-def _volume_row(line: str) -> tuple[int, int, bool] | None:
-    parts = line.split()
-    if len(parts) < 7 or not _VOLID.match(parts[0]) or not _RDEV.match(parts[1]):
-        return None
-    total = _scaled_token(parts[4])
-    used = _scaled_token(parts[5])
-    if total is None or used is None:
-        return None
-    return total[0], used[0], total[1] or used[1]
+def _split_alloc_flags(parts: list[str]) -> tuple[list[str], bool, bool]:
+    """Strip trailing flag words. Returns the value tokens, SHARED, NOT FOUND."""
+
+    data = list(parts)
+    not_found = len(data) >= 2 and data[-2].upper() == "NOT" and data[-1].upper() == "FOUND"
+    if not_found:
+        data = data[:-2]
+    shared = False
+    while data and data[-1].upper() in _ALLOC_FLAGS:
+        shared = shared or data[-1].upper() == "SHARED"
+        data.pop()
+    return data, shared, not_found
 
 
-def _summary_pair(line: str) -> tuple[int, int] | None:
-    without_percent = re.sub(r"\d+(?:\.\d+)?\s*%", " ", line)
-    numbers: list[int] = []
-    for match in _SCALED.finditer(without_percent):
-        numbers.append(_apply_scale(int(match.group(1)), match.group(2)))
-    if len(numbers) < 2:
-        return None
-    return numbers[0], numbers[1]
-
-
-def _scaled_token(token: str) -> tuple[int, bool] | None:
-    match = _SCALED.fullmatch(token)
+def _alloc_count(token: str) -> _AllocCount | None:
+    match = _ALLOC_COUNT.match(token)
     if match is None:
         return None
-    return _apply_scale(int(match.group(1)), match.group(2)), bool(match.group(2))
+    number, suffix = match.group(1), (match.group(2) or "").upper()
+    unit = _ALLOC_SUFFIX[suffix]
+    try:
+        value = int(float(number) * unit) if "." in number else int(number) * unit
+    except OverflowError:
+        return None
+    return _AllocCount(value, exact=not suffix and "." not in number, unit=unit)
 
 
-def _apply_scale(value: int, suffix: str | None) -> int:
-    power = {None: 0, "": 0, "K": 1, "M": 2, "G": 3}[(suffix or "").upper()]
-    return value * (1024**power)
+def _summary_counts(tokens: list[str]) -> tuple[_AllocCount, _AllocCount] | None:
+    counts = [
+        count
+        for token in tokens
+        if not token.endswith("%") and (count := _alloc_count(token)) is not None
+    ]
+    if len(counts) < 2:
+        return None
+    return counts[0], counts[1]
+
+
+def _rounds_to(exact: int, count: _AllocCount) -> bool:
+    """True when ``exact`` is within one suffix unit of a printed count."""
+
+    return abs(exact - count.value) < count.unit
+
+
+def _exact_extent_sums(
+    extents: list[_AllocExtent], total: _AllocCount, used: _AllocCount
+) -> AllocStats | None:
+    """Exact extent sums in place of an abbreviated SUMMARY, or None to keep it."""
+
+    if total.exact and used.exact:
+        return None
+    total_sum = 0
+    used_sum = 0
+    counted = False
+    for extent in extents:
+        if extent.shared:
+            return None
+        if extent.not_found:
+            continue
+        if extent.total is None or extent.used is None:
+            return None
+        if not (extent.total.exact and extent.used.exact):
+            return None
+        total_sum += extent.total.value
+        used_sum += extent.used.value
+        counted = True
+    if not counted or not (_rounds_to(total_sum, total) and _rounds_to(used_sum, used)):
+        return None
+    return AllocStats(total_sum, used_sum)
+
+
+def _sum_extents(extents: list[_AllocExtent]) -> AllocStats | None:
+    """Totals when CP printed no SUMMARY line."""
+
+    total = 0
+    used = 0
+    summed = False
+    for extent in extents:
+        if extent.shared or extent.not_found:
+            continue
+        if extent.total is None or extent.used is None:
+            # Dropping an unreadable extent would understate the host total.
+            return None
+        total += extent.total.value
+        used += extent.used.value
+        summed = True
+    if summed:
+        return AllocStats(total, used)
+    if extents and all(extent.not_found for extent in extents):
+        return AllocStats(0, 0)
+    return None
 
 
 def _cp_error(text: str) -> bool:
