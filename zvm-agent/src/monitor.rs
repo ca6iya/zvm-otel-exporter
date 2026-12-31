@@ -417,20 +417,40 @@ fn hides_a_frame(bytes: &[u8], start: usize, end: usize) -> bool {
 /// A cut-off frame can borrow bytes from the frames after it and still look
 /// complete, because the checksum is one byte. Those frames then run past its
 /// end. A frame that ends inside is payload that only looks like one, and so is
-/// one that runs past an `end` where the next intact frame starts.
+/// one that runs past an `end` where the next intact frame starts. Frames of an
+/// unknown type count as well, unless the cut-off last frame may start at `end`.
 fn overlaps_later_frames(bytes: &[u8], start: usize, end: usize) -> bool {
-    if known_frame_end(bytes, end).is_some() || unknown_frame_at(bytes, end) {
+    let frame_end = |at| known_frame_end(bytes, at).or_else(|| unknown_frame_end(bytes, at));
+    if frame_end(end).is_some() {
         return false;
     }
+    let cut_off = cut_off_by_the_end(bytes, end);
     (start + 1..end).any(|mut at| {
+        if cut_off && known_frame_end(bytes, at).is_none() {
+            return false;
+        }
         while at < end {
-            match known_frame_end(bytes, at) {
+            match frame_end(at) {
                 Some(next) => at = next,
                 None => return false,
             }
         }
         at > end
     })
+}
+
+/// Whether a frame header is at `at`, and the data ends before its frame does.
+fn cut_off_by_the_end(bytes: &[u8], at: usize) -> bool {
+    let Some(&[high, low, MAGIC, version]) = bytes.get(at..at + 4) else {
+        return false;
+    };
+    let length = u16::from_be_bytes([high, low]) as usize;
+    let valid = match version {
+        VERSION => length == FRAME_LEN,
+        VERSION2 => (MIN_V2..=MAX_FRAME).contains(&length),
+        _ => false,
+    };
+    valid && at + length > bytes.len()
 }
 
 fn known_frame_end(bytes: &[u8], at: usize) -> Option<usize> {
@@ -453,16 +473,17 @@ fn known_frame_end(bytes: &[u8], at: usize) -> Option<usize> {
     known.then_some(end)
 }
 
-/// Whether an intact frame of a record type this agent does not know starts at `at`.
-fn unknown_frame_at(bytes: &[u8], at: usize) -> bool {
-    let length = u16_at(bytes, at).unwrap_or(0) as usize;
-    (MIN_V2..=MAX_FRAME).contains(&length)
-        && bytes.get(at..at + length).is_some_and(|frame| {
-            frame[2] == MAGIC
-                && frame[3] == VERSION2
-                && matches!(decode_v2(frame), V2::Unknown)
-                && checksum_ok(frame)
-        })
+/// The end of the intact frame at `at`, if this agent does not know its type.
+fn unknown_frame_end(bytes: &[u8], at: usize) -> Option<usize> {
+    if bytes.get(at + 2) != Some(&MAGIC) || bytes.get(at + 3) != Some(&VERSION2) {
+        return None;
+    }
+    let end = at + u16_at(bytes, at)? as usize;
+    let frame = bytes.get(at..end)?;
+    let unknown = (MIN_V2..=MAX_FRAME).contains(&frame.len())
+        && matches!(decode_v2(frame), V2::Unknown)
+        && checksum_ok(frame);
+    unknown.then_some(end)
 }
 
 fn note_junk(counter: &mut u64, in_junk: &mut bool) {
@@ -927,6 +948,7 @@ mod tests {
             encode_user("LINUX1", 3).unwrap(),
             encode_dasd(0x0191, 3, 4),
             encode_frame("LINUX1", 1_500_000).unwrap(),
+            encode_record(0x7e, 9, &[]),
         ];
         for cut in &frames {
             for first in &frames {

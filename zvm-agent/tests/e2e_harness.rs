@@ -275,26 +275,30 @@ fn failed_reload_preserves_the_exporter() {
         .unwrap();
     let mut agent = Agent(Some(agent));
     wait_for(&auths, "Bearer alpha-token");
-    std::fs::write(
-        &config,
-        format!(
-            "endpoint = http://127.0.0.1:9/v1/metrics\nca_file = {}\nheader.Authorization = bearer-file:{}\n",
-            dir.join("missing-ca.pem").display(),
-            dir.join("missing-token").display()
-        ),
-    )
-    .unwrap();
-    assert!(
-        Command::new("kill")
-            .args(["-HUP", &agent.id().to_string()])
-            .status()
-            .expect("kill -HUP must run")
-            .success(),
-        "kill -HUP failed"
+    let missing_ca = format!(
+        "ca_file = {}\nheader.Authorization = bearer-file:{}\n",
+        dir.join("missing-ca.pem").display(),
+        token.display()
     );
-    thread::sleep(Duration::from_millis(400));
-    std::fs::write(&token, "beta-token\n").unwrap();
-    wait_for(&auths, "Bearer beta-token");
+    let missing_token = format!(
+        "header.Authorization = bearer-file:{}\n",
+        dir.join("missing-token").display()
+    );
+    for (settings, next) in [(missing_ca, "beta-token"), (missing_token, "gamma-token")] {
+        let endpoint = format!("endpoint = http://127.0.0.1:{port}/v1/metrics\n");
+        std::fs::write(&config, endpoint + &settings).unwrap();
+        assert!(
+            Command::new("kill")
+                .args(["-HUP", &agent.id().to_string()])
+                .status()
+                .expect("kill -HUP must run")
+                .success(),
+            "kill -HUP failed"
+        );
+        thread::sleep(Duration::from_millis(400));
+        std::fs::write(&token, format!("{next}\n")).unwrap();
+        wait_for(&auths, &format!("Bearer {next}"));
+    }
     assert!(
         Command::new("kill")
             .args(["-TERM", &agent.id().to_string()])
@@ -308,8 +312,9 @@ fn failed_reload_preserves_the_exporter() {
     let _ = TcpListener::bind("127.0.0.1:0");
     let _ = server.join();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("config reload failed"),
+    assert_eq!(
+        stderr.matches("config reload failed").count(),
+        2,
         "stderr was {stderr}"
     );
     let seen = auths.lock().unwrap().clone();

@@ -184,18 +184,33 @@ def _overlaps_later_frames(data: bytes, start: int, end: int) -> bool:
     """Whether frames that start inside start..end lead past end.
 
     A frame that ends inside is payload that only looks like one, and so is one
-    that runs past an end where the next intact frame starts.
+    that runs past an end where the next intact frame starts. Frames of an
+    unknown type count as well, unless the cut-off last frame may start at end.
     """
 
-    if _known_frame_end(data, end) is not None or _unknown_frame_at(data, end):
+    if _frame_end(data, end) is not None:
         return False
+    cut_off = _cut_off_by_the_end(data, end)
     for first in range(start + 1, end):
+        if cut_off and _known_frame_end(data, first) is None:
+            continue
         at: int | None = first
         while at is not None and at < end:
-            at = _known_frame_end(data, at)
+            at = _frame_end(data, at)
         if at is not None and at > end:
             return True
     return False
+
+
+def _cut_off_by_the_end(data: bytes, at: int) -> bool:
+    """Whether a frame header is at at, and the data ends before its frame does."""
+
+    header = data[at : at + 4]
+    if len(header) < 4 or header[2] != MAGIC:
+        return False
+    length = int.from_bytes(header[:2], "big")
+    valid = length == FRAME_LEN if header[3] == 1 else MIN_V2 <= length <= MAX_FRAME
+    return header[3] in (1, 2) and valid and at + length > len(data)
 
 
 def _known_frame_end(data: bytes, at: int) -> int | None:
@@ -214,15 +229,19 @@ def _known_frame_end(data: bytes, at: int) -> int | None:
     return end if _checksum_ok(frame) else None
 
 
-def _unknown_frame_at(data: bytes, at: int) -> bool:
-    """Whether an intact frame of an unknown record type starts at at."""
+def _frame_end(data: bytes, at: int) -> int | None:
+    """The end of the intact frame at at, of a known or an unknown type."""
 
+    known = _known_frame_end(data, at)
+    if known is not None:
+        return known
     length = int.from_bytes(data[at : at + 2], "big")
     frame = data[at : at + length]
     if not MIN_V2 <= length <= MAX_FRAME or len(frame) < length:
-        return False
+        return None
     unknown = (frame[4], frame[5]) not in V2_LENGTHS
-    return frame[2] == MAGIC and frame[3] == 2 and unknown and _checksum_ok(frame)
+    intact = frame[2] == MAGIC and frame[3] == 2 and unknown and _checksum_ok(frame)
+    return at + length if intact else None
 
 
 def _checksum_ok(frame: bytes) -> bool:

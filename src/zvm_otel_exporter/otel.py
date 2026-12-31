@@ -459,13 +459,16 @@ def _call_shutdown(exporter: object, timeout_millis: float) -> None:
 
 
 def _acquire_unless(lock: threading.Lock, stop: threading.Event | None) -> bool:
-    """Take the lock, or give up when ``stop`` is set while waiting for it."""
+    """Take the lock, or give up once ``stop`` is set."""
 
     if stop is None:
         return lock.acquire()
     while not lock.acquire(timeout=0.1):
         if stop.is_set():
             return False
+    if stop.is_set():
+        lock.release()
+        return False
     return True
 
 
