@@ -160,6 +160,8 @@ def test_collector_templates_keep_tokens_in_the_environment() -> None:
         "cumulativetodelta",
         "batch",
     ]
+    exporter = dynatrace["exporters"]["otlphttp/dynatrace"]
+    assert exporter["headers"] == {"Authorization": "Bearer ${env:DT_PLATFORM_TOKEN}"}
     assert dynatrace["processors"]["cumulativetodelta"]["initial_value"] == "drop"
     assert "cumulative OTLP intake" not in readme
     assert "does not ingest a cumulative counter" in readme

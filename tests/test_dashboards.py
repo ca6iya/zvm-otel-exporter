@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import yaml
@@ -24,12 +25,14 @@ NODE_METRICS = {
     "node_memory_MemTotal_bytes",
     "node_uname_info",
 }
+ONEAGENT_GRAIL_METRICS = {"dt.host.cpu.steal", "dt.host.cpu.usage"}
 ONEAGENT_METRICS = {
     "builtin:host.cpu.steal",
     "builtin:host.cpu.usage",
 }
 _METRIC = re.compile(r"\b(zvm_[a-z0-9_]+|node_[A-Za-z0-9_]+)\b(?!\s*(?:=~|!~|=\"|=\$))")
 _OTEL = re.compile(r"\b(zvm(?:\.[a-z0-9_]+)+)\b")
+_GRAIL = re.compile(r"\bdt\.host\.[a-z0-9_.]+\b")
 _BUILTIN = re.compile(r"\bbuiltin:host\.[a-z0-9.]+\b")
 
 
@@ -162,8 +165,9 @@ def test_dynatrace_queries_use_catalog_or_oneagent_metrics() -> None:
             assert len(tile["description"]) > 20
             for name in _OTEL.findall(tile["query"]):
                 assert name in catalog or name in dimensions, name
-            for name in _BUILTIN.findall(tile["query"]):
-                assert name in ONEAGENT_METRICS, name
+            assert "builtin:" not in tile["query"]
+            for name in _GRAIL.findall(tile["query"]):
+                assert name in ONEAGENT_GRAIL_METRICS, name
     missing = json.loads(
         (DYNATRACE / "metric-events" / "zvm-exporter-missing.json").read_text(encoding="utf-8")
     )
@@ -191,6 +195,63 @@ def test_dynatrace_queries_use_catalog_or_oneagent_metrics() -> None:
         assert ":last" not in selector
         assert body["value"]["modelProperties"]["violatingSamples"] >= 3
         assert "alertOnNoData" in body["value"]["modelProperties"]
+
+
+def test_dynatrace_detectors_match_the_classic_events() -> None:
+    classic = {path.name: path for path in (DYNATRACE / "metric-events").glob("*.json")}
+    detectors = {path.name: path for path in (DYNATRACE / "anomaly-detectors").glob("*.json")}
+    assert len(detectors) == 9
+    assert set(detectors) == set(classic)
+    for name, path in detectors.items():
+        body = json.loads(path.read_text(encoding="utf-8"))
+        old = json.loads(classic[name].read_text(encoding="utf-8"))["value"]
+        model = old["modelProperties"]
+        assert body["schemaId"] == "builtin:davis.anomaly-detectors"
+        value = body["value"]
+        assert value["title"] == old["summary"]
+        # Each account has its own service user, so the files name none.
+        assert value["executionSettings"]["actor"] is None
+        assert value["analyzer"]["name"].endswith(".StaticThresholdAnomalyDetectionAnalyzer")
+        inputs = {item["key"]: item["value"] for item in value["analyzer"]["input"]}
+        assert all(isinstance(item, str) for item in inputs.values())
+        assert float(inputs["threshold"]) == model["threshold"]
+        assert inputs["alertCondition"] == model["alertCondition"]
+        assert inputs["alertOnMissingData"] == str(model["alertOnNoData"]).lower()
+        assert inputs["violatingSamples"] == str(model["violatingSamples"])
+        assert inputs["slidingWindow"] == str(model["samples"])
+        assert inputs["dealertingSamples"] == str(model["dealertingSamples"])
+        query = inputs["query"]
+        assert query.startswith("timeseries ")
+        assert "interval:1m" in query
+        # The detector supplies the time window, and rejects its own sorting.
+        for banned in ("builtin:", "from:", "to:", "sort", "limit "):
+            assert banned not in query.replace("limit = avg", ""), (name, banned)
+        metrics = set(_OTEL.findall(query)) - {"zvm.host.name", "zvm.exporter.guest"}
+        assert metrics <= set(CATALOG)
+        assert set(_GRAIL.findall(query)) <= ONEAGENT_GRAIL_METRICS
+        selector = old["queryDefinition"]["metricSelector"]
+        assert metrics == set(_OTEL.findall(selector))
+        # Each host, or each exporter, is evaluated on its own. A metric without
+        # a host label is split by names that are on the OTLP resource.
+        if all("zvm.host.name" in CATALOG[metric].labels for metric in metrics):
+            split = "by:{zvm.host.name}" if metrics else "by:{dt.entity.host}"
+        else:
+            split = "by:{zvm.host.name, zvm.exporter.guest}"
+            assert {"zvm.host.name", "zvm.exporter.guest"} <= set(CATALOG["zvm.system.info"].labels)
+        assert split in query, name
+        event = {item["key"]: item["value"] for item in value["eventTemplate"]["properties"]}
+        assert event["event.type"] == old["eventTemplate"]["eventType"] + "_EVENT"
+        assert event["event.name"] == old["eventTemplate"]["title"]
+        for dimension in re.findall(r"\{dims:([^}]+)\}", json.dumps(event)):
+            assert dimension in query.partition("by:{")[2].partition("}")[0], name
+
+
+def test_dashboard_pack_is_generated(tmp_path: Path) -> None:
+    shutil.copy(ROOT / "dashboards" / "build_pack.py", tmp_path)
+    subprocess.run([sys.executable, str(tmp_path / "build_pack.py")], check=True)
+    for made in sorted(tmp_path.rglob("*.json")):
+        kept = ROOT / "dashboards" / made.relative_to(tmp_path)
+        assert made.read_text(encoding="utf-8") == kept.read_text(encoding="utf-8"), kept.name
 
 
 def test_dashboard_doc_mentions_perfkit_and_prerequisites() -> None:
