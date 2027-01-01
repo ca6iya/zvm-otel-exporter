@@ -226,20 +226,24 @@ def test_dynatrace_detectors_match_the_classic_events() -> None:
         # The detector supplies the time window, and rejects its own sorting.
         for banned in ("builtin:", "from:", "to:", "sort", "limit "):
             assert banned not in query.replace("limit = avg", ""), (name, banned)
-        metrics = set(_OTEL.findall(query)) - {"zvm.host.name"}
+        metrics = set(_OTEL.findall(query)) - {"zvm.host.name", "zvm.exporter.guest"}
         assert metrics <= set(CATALOG)
         assert set(_GRAIL.findall(query)) <= ONEAGENT_GRAIL_METRICS
         selector = old["queryDefinition"]["metricSelector"]
         assert metrics == set(_OTEL.findall(selector))
-        # A host label is used exactly when every metric in the query has one.
-        if metrics:
-            by_host = all("zvm.host.name" in CATALOG[metric].labels for metric in metrics)
-            assert ("by:{zvm.host.name}" in query) == by_host, name
+        # Each host, or each exporter, is evaluated on its own. A metric without
+        # a host label is split by names that are on the OTLP resource.
+        if all("zvm.host.name" in CATALOG[metric].labels for metric in metrics):
+            split = "by:{zvm.host.name}" if metrics else "by:{dt.entity.host}"
+        else:
+            split = "by:{zvm.host.name, zvm.exporter.guest}"
+            assert {"zvm.host.name", "zvm.exporter.guest"} <= set(CATALOG["zvm.system.info"].labels)
+        assert split in query, name
         event = {item["key"]: item["value"] for item in value["eventTemplate"]["properties"]}
         assert event["event.type"] == old["eventTemplate"]["eventType"] + "_EVENT"
         assert event["event.name"] == old["eventTemplate"]["title"]
         for dimension in re.findall(r"\{dims:([^}]+)\}", json.dumps(event)):
-            assert f"by:{{{dimension}}}" in query, name
+            assert dimension in query.partition("by:{")[2].partition("}")[0], name
 
 
 def test_dashboard_pack_is_generated(tmp_path: Path) -> None:

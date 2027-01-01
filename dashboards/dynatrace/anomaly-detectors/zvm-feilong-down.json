@@ -15,7 +15,7 @@
       "input": [
         {
           "key": "query",
-          "value": "timeseries value = avg(zvm.exporter.up), interval:1m"
+          "value": "timeseries value = avg(zvm.exporter.up), by:{zvm.host.name, zvm.exporter.guest}, interval:1m"
         },
         {
           "key": "threshold",
@@ -55,7 +55,7 @@
         },
         {
           "key": "event.description",
-          "value": "zvm.exporter.up is present and below 1, so the process is exporting and Feilong host collection failed. The missing-data option is off so a dead process does not also raise this event."
+          "value": "zvm.exporter.up is present and below 1, so the process is exporting and Feilong host collection failed. The missing-data option is off so a dead process does not also raise this event. z/VM host: {dims:zvm.host.name}. Exporter guest: {dims:zvm.exporter.guest}."
         }
       ]
     }

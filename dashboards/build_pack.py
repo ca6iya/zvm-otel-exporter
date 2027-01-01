@@ -842,8 +842,12 @@ def _detector(alert: dict) -> dict:
         else "RESOURCE_CONTENTION_EVENT",
         "event.name": alert["summary"],
     }
-    if "by:{zvm.host.name}" in alert["dql"]:
+    if "by:{zvm.host.name" in alert["dql"]:
         description += " z/VM host: {dims:zvm.host.name}."
+    # These metrics carry no labels. Both names come from the OTLP resource, so
+    # one exporter that stops is not hidden by another that still reports.
+    if "zvm.exporter.guest}" in alert["dql"]:
+        description += " Exporter guest: {dims:zvm.exporter.guest}."
     if "by:{dt.entity.host}" in alert["dql"]:
         properties["dt.source_entity"] = "{dims:dt.entity.host}"
     if alert["alert_on_no_data"]:
@@ -913,7 +917,7 @@ EVENTS_SPEC = [
         "z/VM exporter metrics are missing",
         "No zvm.exporter.up samples arrived. The process stopped sending OTLP. This is not a Feilong failure. The missing-data option is set and the threshold is below any real value so a present 0 does not fire this event.",
         "zvm.exporter.up:avg",
-        "timeseries value = avg(zvm.exporter.up), interval:1m",
+        "timeseries value = avg(zvm.exporter.up), by:{zvm.host.name, zvm.exporter.guest}, interval:1m",
         -1,
         "critical",
         5,
@@ -926,7 +930,7 @@ EVENTS_SPEC = [
         "Feilong host collection is failing",
         "zvm.exporter.up is present and below 1, so the process is exporting and Feilong host collection failed. The missing-data option is off so a dead process does not also raise this event.",
         "zvm.exporter.up:avg",
-        "timeseries value = avg(zvm.exporter.up), interval:1m",
+        "timeseries value = avg(zvm.exporter.up), by:{zvm.host.name, zvm.exporter.guest}, interval:1m",
         1,
         "critical",
         5,
@@ -939,7 +943,7 @@ EVENTS_SPEC = [
         "SMAPI is unhealthy",
         "zvm.smapi.healthy is present and below 1. Guest stats may be missing while the process and Feilong host collection are still up.",
         "zvm.smapi.healthy:avg",
-        "timeseries value = avg(zvm.smapi.healthy), interval:1m",
+        "timeseries value = avg(zvm.smapi.healthy), by:{zvm.host.name, zvm.exporter.guest}, interval:1m",
         1,
         "warning",
         5,

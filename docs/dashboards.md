@@ -162,11 +162,13 @@ jq -s --arg actor "$DT_SERVICE_USER_ID" \
   dashboards/dynatrace/anomaly-detectors/*.json |
 curl --fail-with-body \
   "https://${DT_ENV_ID}.apps.dynatrace.com/platform/classic/environment-api/v2/settings/objects?validateOnly=true" \
-  --header "Authorization: Bearer ${DT_PLATFORM_TOKEN}" \
+  --header @<(printf 'Authorization: Bearer %s' "$DT_PLATFORM_TOKEN") \
   --header 'Content-Type: application/json' --data @-
 ```
 
-`validateOnly=true` only checks the objects. Remove it to create them. The address contains `classic`, but it is the platform address of the Settings API. The files and this command have not been run against a live tenant. Before you rely on `zvm-exporter-missing.json`, stop the exporter once and check that the alert opens.
+Run it in bash. The token is passed through a file descriptor, so it is not in the process list. `validateOnly=true` only checks the objects. Remove it to create them. The address contains `classic`, but it is the platform address of the Settings API. The files and this command have not been run against a live tenant. Before you rely on `zvm-exporter-missing.json`, stop the exporter once and check that the alert opens.
+
+If more than one exporter reports to the same environment, the exporter-missing, Feilong, and SMAPI alerts are split by `zvm.host.name` and `zvm.exporter.guest`, so one that stops is not hidden by one that still reports. Both come from the OTLP resource. `zvm.exporter.guest` is read from `/proc/sysinfo`. `zvm.host.name` is on the resource only when `identity.host_name` is set; set it when two exporters run under the same guest userid on different systems. Dynatrace has to keep resource attributes as dimensions: turn on **Advanced OTLP metric dimensions** under Settings, Metrics, OpenTelemetry metrics. Without that, all exporters are evaluated as one. With two exporters, stop one and check that the alert opens while the other still reports.
 
 `dashboards/dynatrace/metric-events/*.json` is for Dynatrace Classic, and stays until Dynatrace retires metric events. It follows the Settings schema `builtin:anomaly-detection.metric-events`. Load them with the Settings API or Monaco (`POST /api/v2/settings/objects`) and an access token that has `settings.write`. `violatingSamples` is at least 3 out of `samples`. Selectors use the `:avg` fold. The schema has no `severity` field. `eventType` is `AVAILABILITY` or `RESOURCE_CONTENTION`. `zvm-exporter-missing.json` sets `alertOnNoData` to true and a threshold below any real value, so it fires when the metric stops arriving and does not fire when the value is 0. `zvm-feilong-down.json` fires when `zvm.exporter.up` is present and its average is below 1, with `alertOnNoData` false. `zvm-smapi-down.json` is the SMAPI warning. `zvm-overcommit-high.json` is the guest-total over host-limit ratio above 1.5, and it is `RESOURCE_CONTENTION` only. Confirm `dt.host.cpu.steal`, or `builtin:host.cpu.steal` on Classic, in your metric browser before enabling the steal event. Paging, spool, and overcommit events are warning.
 
