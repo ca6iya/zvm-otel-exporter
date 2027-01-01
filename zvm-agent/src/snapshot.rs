@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::contract::{
@@ -11,13 +12,15 @@ use crate::contract::{
     LINUX_SYSTEM_INFO, MONITOR_DASD_IO, MONITOR_DASD_THROUGHPUT, MONITOR_DECODE,
     MONITOR_GUEST_CPU_TIME, MONITOR_PAGING_ALLOCATED, MONITOR_PAGING_RATE, MONITOR_PAGING_USED,
     MONITOR_PAGING_UTILIZATION, MONITOR_PROCESSOR_UTILIZATION, MONITOR_SCHEDULER_QUEUE,
-    MONITOR_SYSTEM_CPU_COUNT, MONITOR_SYSTEM_CPU_UTILIZATION, MONITOR_USER_QUEUE,
+    MONITOR_SYSTEM_CPU_COUNT, MONITOR_SYSTEM_CPU_UTILIZATION, MONITOR_USER_QUEUE, RUNTIME_CPU_TIME,
+    RUNTIME_MEMORY, RUNTIME_PROCESSES, RUNTIME_THREADS, RUNTIME_UP,
 };
 use crate::error::{Error, Result};
 use crate::histogram::{HistogramSeries, Temporality};
 use crate::hypfs;
 use crate::monitor;
 use crate::procfs;
+use crate::runtime;
 use crate::sysinfo::{self, SYSINFO_CAP};
 
 /// `/proc` files can list every device. 1 MiB is enough for a guest and still bounded.
@@ -81,6 +84,8 @@ pub struct Paths {
     pub arch: String,
     /// Maximum user, guest, processor, and DASD series kept from one capture.
     pub max_series: usize,
+    /// When false, skip the Java, Tomcat, WebLogic, and HTTP process scan.
+    pub runtimes: bool,
 }
 
 pub const DEFAULT_MAX_SERIES: usize = 4096;
@@ -99,8 +104,58 @@ impl Default for Paths {
             guest_name: String::new(),
             arch: std::env::consts::ARCH.to_string(),
             max_series: DEFAULT_MAX_SERIES,
+            runtimes: true,
         }
     }
+}
+
+struct RuntimeRow {
+    totals: runtime::RuntimeTotals,
+    /// False when only `up` is known, because some processes were not visible.
+    measured: bool,
+}
+
+/// The runtimes to export. A zero that was not measured is left out: after an
+/// incomplete scan only a runtime that was seen is reported, as up.
+fn runtime_rows(proc_root: &Path) -> Vec<RuntimeRow> {
+    static REPORTED: Mutex<Option<String>> = Mutex::new(None);
+    let (rows, problem) = match runtime::scan(proc_root) {
+        Ok(scan) => {
+            let complete = scan.complete;
+            let rows = scan
+                .totals
+                .into_iter()
+                .filter(|totals| complete || totals.processes > 0)
+                .map(|totals| RuntimeRow {
+                    totals,
+                    measured: complete,
+                })
+                .collect();
+            let problem = (!complete).then(|| {
+                "some processes may be hidden from this user; runtime totals are not exported"
+                    .to_string()
+            });
+            (rows, problem)
+        }
+        Err(err) => (
+            Vec::new(),
+            Some(format!("{err}; runtime series are not exported")),
+        ),
+    };
+    let mut reported = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(problem) = new_problem(&mut reported, problem) {
+        eprintln!("zvm-agent: {problem}");
+    }
+    rows
+}
+
+/// The problem to log: once per change of the reason, not once per scrape.
+fn new_problem(reported: &mut Option<String>, problem: Option<String>) -> Option<String> {
+    if *reported == problem {
+        return None;
+    }
+    reported.clone_from(&problem);
+    problem
 }
 
 pub fn collect(paths: &Paths) -> Result<Snapshot> {
@@ -244,6 +299,60 @@ pub fn collect(paths: &Paths) -> Result<Snapshot> {
             nic.transmit_bytes,
             0,
         ));
+    }
+
+    if paths.runtimes {
+        for row in runtime_rows(&paths.proc_root) {
+            let attr = vec![("runtime".to_string(), row.totals.runtime.to_string())];
+            points.push(Point {
+                name: RUNTIME_UP,
+                description: "1 when at least one process of this runtime is running.",
+                unit: "1",
+                kind: Kind::Gauge,
+                attributes: attr.clone(),
+                value: if row.totals.processes > 0 { 1.0 } else { 0.0 },
+                start_unix_nano: 0,
+            });
+            if !row.measured {
+                continue;
+            }
+            points.push(Point {
+                name: RUNTIME_PROCESSES,
+                description: "Processes classified as this runtime. Command lines are not labels.",
+                unit: "{process}",
+                kind: Kind::Gauge,
+                attributes: attr.clone(),
+                value: row.totals.processes as f64,
+                start_unix_nano: 0,
+            });
+            points.push(Point {
+            name: RUNTIME_CPU_TIME,
+            description: "Current sum of CPU seconds for processes of this runtime. It drops when a process exits.",
+            unit: "s",
+            kind: Kind::Gauge,
+            attributes: attr.clone(),
+            value: row.totals.cpu_seconds,
+            start_unix_nano: 0,
+        });
+            points.push(Point {
+                name: RUNTIME_MEMORY,
+                description: "Sum of resident memory for this runtime. Not JVM heap.",
+                unit: "By",
+                kind: Kind::Gauge,
+                attributes: attr.clone(),
+                value: row.totals.memory_bytes,
+                start_unix_nano: 0,
+            });
+            points.push(Point {
+                name: RUNTIME_THREADS,
+                description: "Sum of threads for this runtime.",
+                unit: "{thread}",
+                kind: Kind::Gauge,
+                attributes: attr,
+                value: row.totals.threads as f64,
+                start_unix_nano: 0,
+            });
+        }
     }
 
     if paths.hypfs.is_file() {
@@ -894,6 +1003,7 @@ mod tests {
             guest_name: String::new(),
             arch: "s390x".to_string(),
             max_series: DEFAULT_MAX_SERIES,
+            runtimes: true,
         })
         .unwrap();
         let _ = fs::remove_dir_all(&root);
@@ -977,6 +1087,7 @@ mod tests {
             guest_name: String::new(),
             arch: "s390x".to_string(),
             max_series: DEFAULT_MAX_SERIES,
+            runtimes: true,
         };
         let error = collect(&paths).unwrap_err();
         assert!(error.to_string().contains("regular file"));
@@ -1023,6 +1134,7 @@ mod tests {
             guest_name: String::new(),
             arch: "s390x".to_string(),
             max_series: DEFAULT_MAX_SERIES,
+            runtimes: true,
         })
         .unwrap();
         let _ = fs::remove_dir_all(&root);
@@ -1044,6 +1156,135 @@ mod tests {
             monitor.attributes,
             vec![("zvm.guest.id".to_string(), "LINUX1".to_string())]
         );
+    }
+
+    #[test]
+    fn light_mode_skips_runtime_processes() {
+        let root = std::env::temp_dir().join(format!("zvm-agent-light-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let proc_root = root.join("proc");
+        fs::create_dir_all(proc_root.join("12")).unwrap();
+        fs::create_dir_all(proc_root.join("net")).unwrap();
+        fs::write(proc_root.join("stat"), "cpu0 100 0 0 0 0 0 0 0 0 0\n").unwrap();
+        fs::write(
+            proc_root.join("meminfo"),
+            "MemTotal: 1024 kB\nMemAvailable: 512 kB\n",
+        )
+        .unwrap();
+        fs::write(proc_root.join("diskstats"), "").unwrap();
+        fs::write(proc_root.join("net/dev"), "").unwrap();
+        fs::write(proc_root.join("12/comm"), "java\n").unwrap();
+        fs::write(proc_root.join("12/cmdline"), "java\0-jar\0app.jar\0").unwrap();
+        fs::write(
+            proc_root.join("12/stat"),
+            "12 (java) S 1 1 1 0 -1 0 0 0 0 0 10 0 0 0 20 0 1 0 0 0 0\n",
+        )
+        .unwrap();
+        fs::write(
+            proc_root.join("12/status"),
+            "Name:\tjava\nVmRSS:\t4 kB\nThreads:\t1\n",
+        )
+        .unwrap();
+        let mut paths = Paths {
+            sysinfo: root.join("missing"),
+            proc_root,
+            hypfs: root.join("missing-hypfs"),
+            monitor_file: None,
+            monitor_frames: None,
+            domains: monitor::DomainSet::all(),
+            host_name: String::new(),
+            system_name: String::new(),
+            guest_name: String::new(),
+            arch: "s390x".to_string(),
+            max_series: DEFAULT_MAX_SERIES,
+            runtimes: false,
+        };
+        let light = collect(&paths).unwrap();
+        assert!(light
+            .points
+            .iter()
+            .any(|point| point.name == LINUX_CPU_TIME));
+        assert!(light
+            .points
+            .iter()
+            .all(|point| !point.name.starts_with("zvm.linux.runtime.")));
+        paths.runtimes = true;
+        let full = collect(&paths).unwrap();
+        assert!(full
+            .points
+            .iter()
+            .any(|point| point.name == RUNTIME_UP && point.value == 1.0));
+        // Process 1 is not listed, so other processes may be hidden too.
+        assert!(full
+            .points
+            .iter()
+            .filter(|point| point.name.starts_with("zvm.linux.runtime."))
+            .all(|point| point.name == RUNTIME_UP && point.value == 1.0));
+        fs::create_dir_all(paths.proc_root.join("self")).unwrap();
+        fs::write(paths.proc_root.join("self/mountinfo"), "").unwrap();
+        for file in ["comm", "cmdline", "stat"] {
+            fs::create_dir_all(paths.proc_root.join("1")).unwrap();
+            fs::write(paths.proc_root.join("1").join(file), "init").unwrap();
+        }
+        let complete = collect(&paths).unwrap();
+        assert_eq!(
+            complete
+                .points
+                .iter()
+                .filter(|point| point.name.starts_with("zvm.linux.runtime."))
+                .count(),
+            20
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_runtime_problem_is_logged_again_when_its_reason_changes() {
+        let mut reported = None;
+        let mut log = |problem: Option<&str>| new_problem(&mut reported, problem.map(Into::into));
+        assert_eq!(log(None), None);
+        assert_eq!(log(Some("hidden")).as_deref(), Some("hidden"));
+        assert_eq!(log(Some("hidden")), None);
+        assert_eq!(log(Some("no list")).as_deref(), Some("no list"));
+        assert_eq!(log(None), None);
+        assert_eq!(log(Some("no list")).as_deref(), Some("no list"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_process_list_keeps_the_guest_file_metrics() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("zvm-agent-nolist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let proc_root = root.join("proc");
+        fs::create_dir_all(proc_root.join("net")).unwrap();
+        fs::write(proc_root.join("stat"), "cpu0 100 0 0 0 0 0 0 0 0 0\n").unwrap();
+        fs::write(
+            proc_root.join("meminfo"),
+            "MemTotal: 1024 kB\nMemAvailable: 512 kB\n",
+        )
+        .unwrap();
+        fs::write(proc_root.join("diskstats"), "").unwrap();
+        fs::write(proc_root.join("net/dev"), "").unwrap();
+        // Files can still be opened by name, but the directory cannot be listed.
+        fs::set_permissions(&proc_root, fs::Permissions::from_mode(0o311)).unwrap();
+        let root_user = fs::read_dir(&proc_root).is_ok();
+        let snapshot = collect(&Paths {
+            sysinfo: root.join("missing"),
+            proc_root: proc_root.clone(),
+            hypfs: root.join("missing-hypfs"),
+            ..Paths::default()
+        });
+        fs::set_permissions(&proc_root, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        if root_user {
+            return;
+        }
+        let points = snapshot.unwrap().points;
+        assert!(points.iter().any(|point| point.name == LINUX_CPU_TIME));
+        assert!(points
+            .iter()
+            .all(|point| !point.name.starts_with("zvm.linux.runtime.")));
     }
 
     #[test]
@@ -1183,6 +1424,7 @@ mod tests {
             guest_name: String::new(),
             arch: "s390x".to_string(),
             max_series: DEFAULT_MAX_SERIES,
+            runtimes: true,
         })
         .unwrap();
         assert!(snapshot
@@ -1225,6 +1467,7 @@ mod tests {
             guest_name: String::new(),
             arch: "s390x".to_string(),
             max_series: DEFAULT_MAX_SERIES,
+            runtimes: true,
         })
         .unwrap();
         let _ = fs::remove_dir_all(&root);
@@ -1265,6 +1508,7 @@ mod tests {
             guest_name: String::new(),
             arch: "s390x".to_string(),
             max_series: 4,
+            runtimes: true,
         })
         .unwrap();
         let _ = fs::remove_dir_all(&root);
@@ -1319,6 +1563,7 @@ mod tests {
             guest_name: String::new(),
             arch: "s390x".to_string(),
             max_series: 1,
+            runtimes: true,
         })
         .unwrap();
         let _ = fs::remove_dir_all(&root);

@@ -18,6 +18,7 @@ pub mod monitor;
 pub mod otlp;
 pub mod procfs;
 pub mod queue;
+pub mod runtime;
 pub mod signals;
 pub mod snapshot;
 pub mod sysinfo;

@@ -108,6 +108,7 @@ fn run(args: Vec<String>) -> Result<()> {
             "--host-name" => paths.host_name = need(&args, &mut index, arg)?,
             "--system-name" => paths.system_name = need(&args, &mut index, arg)?,
             "--guest-name" => paths.guest_name = need(&args, &mut index, arg)?,
+            "--light" => paths.runtimes = false,
             "--queue-size" => {
                 export.queue_size = whole(&need(&args, &mut index, arg)?, "--queue-size")? as usize
             }
@@ -640,6 +641,7 @@ zvm-agent reads this Linux guest and exports OTLP metrics.
             [--monitor-file PATH] [--monitor-frames PATH]
             [--replay FILE] [--generate-frames FILE] [--seed N]
             [--host-name NAME] [--system-name NAME] [--guest-name USERID]
+            [--light]
   zvm-agent contract
 
 --proc-root defaults to /proc. Missing /proc/sysinfo and a missing hypfs
@@ -649,6 +651,8 @@ frames are 24 bytes. Version 2 frames add system, processor, storage, user,
 and DASD domains. A truncated or unknown record is counted and does not hide
 the next intact frame. --domains chooses which of those domains are exported.
 Neither input reads /dev/monreader. --monreader is rejected.
+--light skips the Java, Tomcat, WebLogic, and HTTP process scan and keeps the
+guest file metrics.
 
 OTLP batches sit in a bounded queue. A collector that is down is retried
 with exponential backoff. SIGTERM and SIGINT flush that queue before exit.
