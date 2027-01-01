@@ -132,10 +132,12 @@ pub fn scan(proc_root: &Path) -> Result<Scan> {
 ///
 /// A listed process 1 is not enough when `/proc` hides processes: it can belong
 /// to this user. It is proof when it belongs to another user, because the same
-/// access shows every process. CAP_SYS_PTRACE also shows every process.
+/// access shows every process. CAP_SYS_PTRACE also shows every process, and so
+/// does the group that the mount exempts.
 fn nothing_hidden(proc_root: &Path) -> bool {
     const CAP_SYS_PTRACE: u64 = 1 << 19;
-    if matches!(mount_hides_processes(proc_root), Ok(false)) {
+    let hiding = hiding_mount_options(proc_root);
+    if matches!(hiding, Ok(None)) {
         return true;
     }
     let Ok(own) = read_lossy(&proc_root.join("self/status")) else {
@@ -146,6 +148,11 @@ fn nothing_hidden(proc_root: &Path) -> bool {
         .unwrap_or(0);
     if capabilities & CAP_SYS_PTRACE != 0 {
         return true;
+    }
+    if let Ok(Some(options)) = hiding {
+        if in_exempt_group(&options, &own) && gids_are_global(proc_root) {
+            return true;
+        }
     }
     let Ok(init) = read_lossy(&proc_root.join("1/status")) else {
         return false;
@@ -160,25 +167,57 @@ fn nothing_hidden(proc_root: &Path) -> bool {
     }
 }
 
-/// Whether `proc_root` is mounted with a `hidepid` that removes processes from
-/// the list. With `hidepid=1` they stay listed and their files are refused.
-fn mount_hides_processes(proc_root: &Path) -> io::Result<bool> {
+/// The options of the `proc_root` mount when its `hidepid` removes processes
+/// from the list. With `hidepid=1` they stay listed and their files are refused.
+fn hiding_mount_options(proc_root: &Path) -> io::Result<Option<String>> {
     let device = device_number(fs::metadata(proc_root)?.dev());
     let mounts = read_lossy(&proc_root.join("self/mountinfo"))?;
-    Ok(mounts.lines().any(|line| {
-        let Some((mount, filesystem)) = line.split_once(" - ") else {
-            return false;
-        };
+    Ok(mounts.lines().find_map(|line| {
+        let (mount, filesystem) = line.split_once(" - ")?;
+        if mount.split_whitespace().nth(2) != Some(device.as_str()) {
+            return None;
+        }
         let mut filesystem = filesystem.split_whitespace();
-        mount.split_whitespace().nth(2) == Some(device.as_str())
-            && filesystem.next() == Some("proc")
-            && filesystem
-                .nth(1)
-                .unwrap_or("")
-                .split(',')
-                .filter_map(|option| option.strip_prefix("hidepid="))
-                .any(|value| !matches!(value, "0" | "off" | "1" | "noaccess"))
+        if filesystem.next() != Some("proc") {
+            return None;
+        }
+        let options = filesystem.nth(1)?;
+        let hidepid = mount_option(options, "hidepid=")?;
+        (!matches!(hidepid, "0" | "off" | "1" | "noaccess")).then(|| options.to_string())
     }))
+}
+
+fn mount_option<'a>(options: &'a str, key: &str) -> Option<&'a str> {
+    options
+        .split(',')
+        .find_map(|option| option.strip_prefix(key))
+}
+
+/// True when this process is in the group that sees every process.
+/// `hidepid=4` ignores that group. The kernel leaves `gid=` out when the group is 0.
+fn in_exempt_group(options: &str, own_status: &str) -> bool {
+    if !matches!(
+        mount_option(options, "hidepid="),
+        Some("2") | Some("invisible")
+    ) {
+        return false;
+    }
+    let exempt = mount_option(options, "gid=").unwrap_or("0");
+    // The fourth number is the group used for file access.
+    status_field(own_status, "Gid:", 3) == Some(exempt)
+        || own_status
+            .lines()
+            .find_map(|line| line.strip_prefix("Groups:"))
+            .is_some_and(|groups| groups.split_whitespace().any(|group| group == exempt))
+}
+
+/// The mount option holds a global group number, and the process status holds
+/// one of this user namespace. They compare only when no mapping is in use.
+fn gids_are_global(proc_root: &Path) -> bool {
+    match read_lossy(&proc_root.join("self/gid_map")) {
+        Ok(map) => map.split_whitespace().eq(["0", "0", "4294967295"]),
+        Err(err) => gone(&err),
+    }
 }
 
 /// A device number the way `mountinfo` writes it.
@@ -477,6 +516,26 @@ mod tests {
         ] {
             assert!(complete(open, user, user), "{open}");
         }
+        // The exempt group sees every process, by file group or by membership.
+        let by_group = "Uid:\t1000\t1000\t1000\t1000\nGid:\t5\t5\t5\t27\nGroups:\t5 \n";
+        let member = "Uid:\t1000\t1000\t1000\t1000\nGid:\t5\t5\t5\t5\nGroups:\t5 27 \n";
+        let outsider = "Uid:\t1000\t1000\t1000\t1000\nGid:\t27\t27\t27\t5\nGroups:\t5 127 \n";
+        let root_group = "Uid:\t1000\t1000\t1000\t1000\nGid:\t0\t0\t0\t0\nGroups:\t\n";
+        for own in [by_group, member] {
+            assert!(complete("rw,gid=27,hidepid=invisible", own, user), "{own}");
+            assert!(complete("rw,gid=27,hidepid=2", own, user), "{own}");
+            assert!(!complete("rw,gid=27,hidepid=ptraceable", own, user));
+            assert!(!complete("rw,hidepid=2", own, user), "{own}");
+        }
+        assert!(!complete("rw,gid=27,hidepid=2", outsider, user));
+        assert!(!complete("rw,gid=27,hidepid=2", root_group, user));
+        assert!(complete("rw,hidepid=2", root_group, user));
+        // A mapped group number is not the one in the mount options.
+        let gid_map = root.join("self/gid_map");
+        fs::write(&gid_map, "         0     100000      65536\n").unwrap();
+        assert!(!complete("rw,gid=27,hidepid=2", member, user));
+        fs::write(&gid_map, "         0          0 4294967295\n").unwrap();
+        assert!(complete("rw,gid=27,hidepid=2", member, user));
         // The options of another /proc mount do not count.
         let other = "30 1 0:0 / /srv/proc rw - proc proc rw,hidepid=2\n";
         fs::write(root.join("self/mountinfo"), other).unwrap();
