@@ -10,6 +10,7 @@
 
 use std::fs;
 use std::io::{self, ErrorKind, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::error::{Error, Result};
@@ -76,8 +77,8 @@ struct Process {
 pub fn scan(proc_root: &Path) -> Result<Scan> {
     let mut acc = [Acc::default(); 4];
     let mut complete = true;
-    // Process 1 always exists. With hidepid=2 it is missing from the list, and
-    // so are the other processes this user may not see.
+    // Process 1 always exists. When it is missing from the list, so are the
+    // other processes this user may not see.
     let mut init_listed = false;
     let entries = fs::read_dir(proc_root)
         .map_err(|_| Error::new(format!("cannot list processes in {}", proc_root.display())))?;
@@ -123,8 +124,68 @@ pub fn scan(proc_root: &Path) -> Result<Scan> {
         .collect();
     Ok(Scan {
         totals,
-        complete: complete && init_listed,
+        complete: complete && init_listed && nothing_hidden(proc_root),
     })
+}
+
+/// True when the process list cannot be missing another user's processes.
+///
+/// A listed process 1 is not enough when `/proc` hides processes: it can belong
+/// to this user. It is proof when it belongs to another user, because the same
+/// access shows every process. CAP_SYS_PTRACE also shows every process.
+fn nothing_hidden(proc_root: &Path) -> bool {
+    const CAP_SYS_PTRACE: u64 = 1 << 19;
+    if matches!(mount_hides_processes(proc_root), Ok(false)) {
+        return true;
+    }
+    let Ok(own) = read_lossy(&proc_root.join("self/status")) else {
+        return false;
+    };
+    let capabilities = status_field(&own, "CapEff:", 0)
+        .and_then(|value| u64::from_str_radix(value, 16).ok())
+        .unwrap_or(0);
+    if capabilities & CAP_SYS_PTRACE != 0 {
+        return true;
+    }
+    let Ok(init) = read_lossy(&proc_root.join("1/status")) else {
+        return false;
+    };
+    // The second number is the effective user.
+    match (
+        status_field(&own, "Uid:", 1),
+        status_field(&init, "Uid:", 1),
+    ) {
+        (Some(own), Some(init)) => own != init,
+        _ => false,
+    }
+}
+
+/// Whether `proc_root` is mounted with a `hidepid` that removes processes from
+/// the list. With `hidepid=1` they stay listed and their files are refused.
+fn mount_hides_processes(proc_root: &Path) -> io::Result<bool> {
+    let device = device_number(fs::metadata(proc_root)?.dev());
+    let mounts = read_lossy(&proc_root.join("self/mountinfo"))?;
+    Ok(mounts.lines().any(|line| {
+        let Some((mount, filesystem)) = line.split_once(" - ") else {
+            return false;
+        };
+        let mut filesystem = filesystem.split_whitespace();
+        mount.split_whitespace().nth(2) == Some(device.as_str())
+            && filesystem.next() == Some("proc")
+            && filesystem
+                .nth(1)
+                .unwrap_or("")
+                .split(',')
+                .filter_map(|option| option.strip_prefix("hidepid="))
+                .any(|value| !matches!(value, "0" | "off" | "1" | "noaccess"))
+    }))
+}
+
+/// A device number the way `mountinfo` writes it.
+fn device_number(dev: u64) -> String {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & 0xffff_ff00);
+    format!("{major}:{minor}")
 }
 
 /// True when the process exited between the listing and the read.
@@ -224,8 +285,12 @@ fn parse_stat(text: &str) -> io::Result<Option<(u64, u64)>> {
 }
 
 fn status_number(status: &str, key: &str) -> Option<u64> {
+    status_field(status, key, 0)?.parse().ok()
+}
+
+fn status_field<'a>(status: &'a str, key: &str, index: usize) -> Option<&'a str> {
     let rest = status.lines().find_map(|line| line.strip_prefix(key))?;
-    rest.split_whitespace().next()?.parse().ok()
+    rest.split_whitespace().nth(index)
 }
 
 #[cfg(test)]
@@ -255,6 +320,7 @@ mod tests {
         write_proc(&root, 12, "java", "java -jar /opt/app.jar", 50, 2);
         write_proc(&root, 13, "nginx", "nginx: master process", 10, 1);
         write_proc(&root, 1, "systemd", "/sbin/init", 1, 1);
+        write_self(&root, "rw", "");
         write_proc(&root, 14, "bash", "bash", 1, 1);
         write_proc(&root, 15, "bash", "bash check.sh weblogic.Server", 90, 32);
         let scan = scan(&root).unwrap();
@@ -342,6 +408,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("zvm-agent-exit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         write_proc(&root, 1, "systemd", "/sbin/init", 1, 1);
+        write_self(&root, "rw", "");
         write_proc(&root, 40, "nginx", "nginx: master process", 1, 8);
         write_proc(&root, 41, "nginx", "nginx: worker process", 1, 8);
         fs::remove_file(root.join("41/status")).unwrap();
@@ -358,7 +425,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("zvm-agent-hidden-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        // hidepid=2: only this user's processes are listed.
+        write_self(&root, "rw", "");
+        // Process 1 is not listed, so other processes are missing too.
         write_proc(&root, 50, "nginx", "nginx: master process", 1, 8);
         assert!(!scan(&root).unwrap().complete);
         // hidepid=1: the process is listed and its files are refused.
@@ -373,6 +441,64 @@ mod tests {
         // Root can read it anyway.
         assert_eq!(refused_scan.complete, !refused);
         assert_eq!(processes(&refused_scan.totals, "http"), 1);
+    }
+
+    #[test]
+    fn a_listed_process_1_does_not_prove_that_nothing_is_hidden() {
+        let root = std::env::temp_dir().join(format!("zvm-agent-hidepid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        write_proc(&root, 1, "agent", "zvm-agent", 1, 1);
+        let complete = |options: &str, own: &str, init: &str| {
+            write_self(&root, options, own);
+            fs::write(root.join("1/status"), init).unwrap();
+            scan(&root).unwrap().complete
+        };
+        let user = "Uid:\t1000\t1000\t1000\t1000\nCapEff:\t0000000000000000\n";
+        let root_user = "Uid:\t0\t0\t0\t0\nCapEff:\t00000000a80425fb\n";
+        let ptrace = "Uid:\t0\t0\t0\t0\nCapEff:\t000001ffffffffff\n";
+        for hidden in [
+            "rw,hidepid=2",
+            "rw,gid=27,hidepid=invisible",
+            "rw,hidepid=ptraceable",
+        ] {
+            // Process 1 is listed only because it is this user's own.
+            assert!(!complete(hidden, user, user), "{hidden}");
+            assert!(!complete(hidden, root_user, root_user), "{hidden}");
+            assert!(!complete(hidden, "", ""), "{hidden}");
+            // Another user's process 1 is listed, or the capability is there.
+            assert!(complete(hidden, user, root_user), "{hidden}");
+            assert!(complete(hidden, ptrace, root_user), "{hidden}");
+        }
+        for open in [
+            "rw",
+            "rw,hidepid=off",
+            "rw,hidepid=1",
+            "rw,hidepid=noaccess",
+        ] {
+            assert!(complete(open, user, user), "{open}");
+        }
+        // The options of another /proc mount do not count.
+        let other = "30 1 0:0 / /srv/proc rw - proc proc rw,hidepid=2\n";
+        fs::write(root.join("self/mountinfo"), other).unwrap();
+        assert!(scan(&root).unwrap().complete);
+        fs::remove_file(root.join("self/mountinfo")).unwrap();
+        fs::write(root.join("self/status"), user).unwrap();
+        fs::write(root.join("1/status"), user).unwrap();
+        let unknown = scan(&root).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert!(!unknown.complete);
+    }
+
+    /// The agent's own entry, with `root` as a `/proc` mounted with `options`.
+    fn write_self(root: &Path, options: &str, status: &str) {
+        fs::create_dir_all(root.join("self")).unwrap();
+        let device = device_number(fs::metadata(root).unwrap().dev());
+        fs::write(
+            root.join("self/mountinfo"),
+            format!("25 30 {device} / /proc rw,nosuid shared:13 - proc proc {options}\n"),
+        )
+        .unwrap();
+        fs::write(root.join("self/status"), status).unwrap();
     }
 
     fn write_proc(root: &Path, pid: u32, comm: &str, cmdline: &str, cpu_ticks: u64, rss_kb: u64) {

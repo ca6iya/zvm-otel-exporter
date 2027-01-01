@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::contract::{
@@ -118,7 +118,7 @@ struct RuntimeRow {
 /// The runtimes to export. A zero that was not measured is left out: after an
 /// incomplete scan only a runtime that was seen is reported, as up.
 fn runtime_rows(proc_root: &Path) -> Vec<RuntimeRow> {
-    static REPORTED: AtomicBool = AtomicBool::new(false);
+    static REPORTED: Mutex<Option<String>> = Mutex::new(None);
     let (rows, problem) = match runtime::scan(proc_root) {
         Ok(scan) => {
             let complete = scan.complete;
@@ -132,7 +132,7 @@ fn runtime_rows(proc_root: &Path) -> Vec<RuntimeRow> {
                 })
                 .collect();
             let problem = (!complete).then(|| {
-                "some processes are hidden from this user; runtime totals are not exported"
+                "some processes may be hidden from this user; runtime totals are not exported"
                     .to_string()
             });
             (rows, problem)
@@ -142,12 +142,20 @@ fn runtime_rows(proc_root: &Path) -> Vec<RuntimeRow> {
             Some(format!("{err}; runtime series are not exported")),
         ),
     };
-    // Once per change, not once per scrape.
-    let reported = REPORTED.swap(problem.is_some(), Ordering::Relaxed);
-    if let (Some(problem), false) = (problem, reported) {
+    let mut reported = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(problem) = new_problem(&mut reported, problem) {
         eprintln!("zvm-agent: {problem}");
     }
     rows
+}
+
+/// The problem to log: once per change of the reason, not once per scrape.
+fn new_problem(reported: &mut Option<String>, problem: Option<String>) -> Option<String> {
+    if *reported == problem {
+        return None;
+    }
+    reported.clone_from(&problem);
+    problem
 }
 
 pub fn collect(paths: &Paths) -> Result<Snapshot> {
@@ -1212,6 +1220,8 @@ mod tests {
             .iter()
             .filter(|point| point.name.starts_with("zvm.linux.runtime."))
             .all(|point| point.name == RUNTIME_UP && point.value == 1.0));
+        fs::create_dir_all(paths.proc_root.join("self")).unwrap();
+        fs::write(paths.proc_root.join("self/mountinfo"), "").unwrap();
         for file in ["comm", "cmdline", "stat"] {
             fs::create_dir_all(paths.proc_root.join("1")).unwrap();
             fs::write(paths.proc_root.join("1").join(file), "init").unwrap();
@@ -1226,6 +1236,18 @@ mod tests {
             20
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_runtime_problem_is_logged_again_when_its_reason_changes() {
+        let mut reported = None;
+        let mut log = |problem: Option<&str>| new_problem(&mut reported, problem.map(Into::into));
+        assert_eq!(log(None), None);
+        assert_eq!(log(Some("hidden")).as_deref(), Some("hidden"));
+        assert_eq!(log(Some("hidden")), None);
+        assert_eq!(log(Some("no list")).as_deref(), Some("no list"));
+        assert_eq!(log(None), None);
+        assert_eq!(log(Some("no list")).as_deref(), Some("no list"));
     }
 
     #[cfg(unix)]
