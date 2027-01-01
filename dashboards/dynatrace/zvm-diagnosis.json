@@ -60,15 +60,15 @@
     "3": {
       "type": "data",
       "title": "OneAgent CPU steal",
-      "description": "builtin:host.cpu.steal from OneAgent, percent. Empty until the Linux guest is monitored by OneAgent. This tile does not use the z/VM LPAR variable.",
-      "query": "timeseries avg(builtin:host.cpu.steal), by:{dt.entity.host}",
+      "description": "dt.host.cpu.steal from OneAgent, percent. Empty until the Linux guest is monitored by OneAgent. This tile does not use the z/VM LPAR variable.",
+      "query": "timeseries avg(dt.host.cpu.steal), by:{dt.entity.host}",
       "visualization": "lineChart"
     },
     "4": {
       "type": "data",
       "title": "OneAgent CPU usage",
-      "description": "builtin:host.cpu.usage. Compare with steal. Usage without steal is work inside Linux. This tile does not use the z/VM LPAR variable.",
-      "query": "timeseries avg(builtin:host.cpu.usage), by:{dt.entity.host}",
+      "description": "dt.host.cpu.usage. Compare with steal. Usage without steal is work inside Linux. This tile does not use the z/VM LPAR variable.",
+      "query": "timeseries avg(dt.host.cpu.usage), by:{dt.entity.host}",
       "visualization": "lineChart"
     }
   },

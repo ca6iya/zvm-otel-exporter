@@ -19,7 +19,7 @@
     },
     "eventTemplate": {
       "title": "z/VM exporter metrics are missing",
-      "description": "No zvm.exporter.up samples arrived. The process stopped sending OTLP. This is not a Feilong failure. alertOnNoData is set and the threshold is below any real value so a present 0 does not fire this event.",
+      "description": "No zvm.exporter.up samples arrived. The process stopped sending OTLP. This is not a Feilong failure. The missing-data option is set and the threshold is below any real value so a present 0 does not fire this event.",
       "eventType": "AVAILABILITY",
       "davisMerge": true
     }

@@ -10,7 +10,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 GRAFANA = ROOT / "grafana"
 DYNATRACE = ROOT / "dynatrace"
+# Dynatrace Classic. Kept until Dynatrace retires metric events.
 EVENTS = DYNATRACE / "metric-events"
+# The latest Dynatrace: custom alerts that run a DQL query.
+DETECTORS = DYNATRACE / "anomaly-detectors"
+STATIC_THRESHOLD = "dt.statistics.ui.anomaly_detection.StaticThresholdAnomalyDetectionAnalyzer"
 
 DS = {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}
 
@@ -794,11 +798,93 @@ def _tile(title: str, description: str, query: str, x: int, y: int, w: int, h: i
     }
 
 
+def _classic_event(alert: dict) -> dict:
+    """A metric event, for Dynatrace Classic."""
+
+    return {
+        "schemaId": "builtin:anomaly-detection.metric-events",
+        "scope": "environment",
+        "value": {
+            "enabled": True,
+            "summary": alert["summary"],
+            "queryDefinition": {
+                "type": "METRIC_SELECTOR",
+                "metricSelector": alert["selector"],
+            },
+            "modelProperties": {
+                "type": "STATIC_THRESHOLD",
+                "threshold": alert["threshold"],
+                "alertOnNoData": alert["alert_on_no_data"],
+                "alertCondition": alert["condition"],
+                "violatingSamples": alert["violating"],
+                "samples": alert["samples"],
+                "dealertingSamples": alert["samples"],
+            },
+            "eventTemplate": {
+                "title": alert["summary"],
+                "description": alert["description"],
+                "eventType": "AVAILABILITY"
+                if alert["severity"] == "critical"
+                else "RESOURCE_CONTENTION",
+                "davisMerge": True,
+            },
+        },
+    }
+
+
+def _detector(alert: dict) -> dict:
+    """The same alert as an anomaly detector. Every analyzer input is a string."""
+
+    description = alert["description"]
+    properties = {
+        "event.type": "AVAILABILITY_EVENT"
+        if alert["severity"] == "critical"
+        else "RESOURCE_CONTENTION_EVENT",
+        "event.name": alert["summary"],
+    }
+    if "by:{zvm.host.name}" in alert["dql"]:
+        description += " z/VM host: {dims:zvm.host.name}."
+    if "by:{dt.entity.host}" in alert["dql"]:
+        properties["dt.source_entity"] = "{dims:dt.entity.host}"
+    if alert["alert_on_no_data"]:
+        description += " Minutes without data: {missing_data_samples}."
+    properties["event.description"] = description
+    inputs = {
+        "query": alert["dql"],
+        "threshold": str(alert["threshold"]),
+        "alertCondition": alert["condition"],
+        "alertOnMissingData": str(alert["alert_on_no_data"]).lower(),
+        "violatingSamples": str(alert["violating"]),
+        "slidingWindow": str(alert["samples"]),
+        "dealertingSamples": str(alert["samples"]),
+    }
+    return {
+        "schemaId": "builtin:davis.anomaly-detectors",
+        "scope": "environment",
+        "value": {
+            "enabled": True,
+            "title": alert["summary"],
+            "description": alert["description"],
+            "source": "zvm-otel-exporter",
+            # The service user that runs the query. It is different in every account.
+            "executionSettings": {"actor": None, "queryOffset": None},
+            "analyzer": {
+                "name": STATIC_THRESHOLD,
+                "input": [{"key": key, "value": value} for key, value in inputs.items()],
+            },
+            "eventTemplate": {
+                "properties": [{"key": key, "value": value} for key, value in properties.items()]
+            },
+        },
+    }
+
+
 def _event(
     name: str,
     summary: str,
     description: str,
     selector: str,
+    dql: str,
     threshold: float,
     severity: str,
     samples: int,
@@ -807,29 +893,17 @@ def _event(
     alert_on_no_data: bool = False,
 ) -> dict:
     return {
-        "schemaId": "builtin:anomaly-detection.metric-events",
-        "scope": "environment",
-        "value": {
-            "enabled": True,
-            "summary": summary,
-            "queryDefinition": {"type": "METRIC_SELECTOR", "metricSelector": selector},
-            "modelProperties": {
-                "type": "STATIC_THRESHOLD",
-                "threshold": threshold,
-                "alertOnNoData": alert_on_no_data,
-                "alertCondition": condition,
-                "violatingSamples": violating,
-                "samples": samples,
-                "dealertingSamples": samples,
-            },
-            "eventTemplate": {
-                "title": summary,
-                "description": description,
-                "eventType": "AVAILABILITY" if severity == "critical" else "RESOURCE_CONTENTION",
-                "davisMerge": True,
-            },
-        },
-        "fileName": name,
+        "name": name,
+        "summary": summary,
+        "description": description,
+        "selector": selector,
+        "dql": dql,
+        "threshold": threshold,
+        "severity": severity,
+        "samples": samples,
+        "violating": violating,
+        "condition": condition,
+        "alert_on_no_data": alert_on_no_data,
     }
 
 
@@ -837,8 +911,9 @@ EVENTS_SPEC = [
     _event(
         "zvm-exporter-missing.json",
         "z/VM exporter metrics are missing",
-        "No zvm.exporter.up samples arrived. The process stopped sending OTLP. This is not a Feilong failure. alertOnNoData is set and the threshold is below any real value so a present 0 does not fire this event.",
+        "No zvm.exporter.up samples arrived. The process stopped sending OTLP. This is not a Feilong failure. The missing-data option is set and the threshold is below any real value so a present 0 does not fire this event.",
         "zvm.exporter.up:avg",
+        "timeseries value = avg(zvm.exporter.up), interval:1m",
         -1,
         "critical",
         5,
@@ -849,8 +924,9 @@ EVENTS_SPEC = [
     _event(
         "zvm-feilong-down.json",
         "Feilong host collection is failing",
-        "zvm.exporter.up is present and below 1, so the process is exporting and Feilong host collection failed. alertOnNoData is false so a dead process does not also raise this event.",
+        "zvm.exporter.up is present and below 1, so the process is exporting and Feilong host collection failed. The missing-data option is off so a dead process does not also raise this event.",
         "zvm.exporter.up:avg",
+        "timeseries value = avg(zvm.exporter.up), interval:1m",
         1,
         "critical",
         5,
@@ -863,6 +939,7 @@ EVENTS_SPEC = [
         "SMAPI is unhealthy",
         "zvm.smapi.healthy is present and below 1. Guest stats may be missing while the process and Feilong host collection are still up.",
         "zvm.smapi.healthy:avg",
+        "timeseries value = avg(zvm.smapi.healthy), interval:1m",
         1,
         "warning",
         5,
@@ -875,6 +952,9 @@ EVENTS_SPEC = [
         "Guest memory exceeds LPAR memory",
         "Sum of zvm.guest.memory.total divided by zvm.host.memory.limit is above 1.5. Warning only, same policy as paging and spool. There is no critical overcommit event.",
         "(zvm.guest.memory.total:sum)/(zvm.host.memory.limit:avg)",
+        "timeseries {guests = sum(zvm.guest.memory.total, rollup:avg), limit = avg(zvm.host.memory.limit)}, by:{zvm.host.name}, interval:1m\n"
+        "| fieldsAdd value = guests[] / limit[]\n"
+        "| fieldsKeep value, zvm.host.name, timeframe, interval",
         1.5,
         "warning",
         5,
@@ -885,6 +965,7 @@ EVENTS_SPEC = [
         "z/VM CPU above 85 percent",
         "zvm.system.cpu.utilization stayed above 0.85. Compare with guest CPU and host steal.",
         "zvm.system.cpu.utilization:avg",
+        "timeseries value = avg(zvm.system.cpu.utilization), by:{zvm.host.name}, interval:1m",
         0.85,
         "warning",
         5,
@@ -895,6 +976,7 @@ EVENTS_SPEC = [
         "z/VM CPU above 95 percent",
         "zvm.system.cpu.utilization stayed above 0.95.",
         "zvm.system.cpu.utilization:avg",
+        "timeseries value = avg(zvm.system.cpu.utilization), by:{zvm.host.name}, interval:1m",
         0.95,
         "critical",
         5,
@@ -905,6 +987,7 @@ EVENTS_SPEC = [
         "Linux CPU steal above 10 percent",
         "OneAgent host CPU steal stayed above 10 percent. Requires the host to be monitored by OneAgent.",
         "builtin:host.cpu.steal:avg",
+        "timeseries value = avg(dt.host.cpu.steal), by:{dt.entity.host}, interval:1m",
         10,
         "warning",
         5,
@@ -915,6 +998,7 @@ EVENTS_SPEC = [
         "z/VM paging space above 80 percent",
         "zvm.paging.utilization stayed above 0.8. Warning only.",
         "zvm.paging.utilization:avg",
+        "timeseries value = avg(zvm.paging.utilization), by:{zvm.host.name}, interval:1m",
         0.8,
         "warning",
         5,
@@ -925,6 +1009,7 @@ EVENTS_SPEC = [
         "z/VM spool space above 80 percent",
         "zvm.spool.utilization stayed above 0.8. Warning only.",
         "zvm.spool.utilization:avg",
+        "timeseries value = avg(zvm.spool.utilization), by:{zvm.host.name}, interval:1m",
         0.8,
         "warning",
         5,
@@ -936,6 +1021,7 @@ EVENTS_SPEC = [
 def main() -> None:
     GRAFANA.mkdir(parents=True, exist_ok=True)
     EVENTS.mkdir(parents=True, exist_ok=True)
+    DETECTORS.mkdir(parents=True, exist_ok=True)
     dashboards = {
         "zvm-fleet.json": _dashboard(
             "zvm-fleet",
@@ -1037,8 +1123,8 @@ def main() -> None:
                 ),
                 _tile(
                     "OneAgent CPU steal",
-                    "builtin:host.cpu.steal from OneAgent, percent. Empty until the Linux guest is monitored by OneAgent. This tile does not use the z/VM LPAR variable.",
-                    "timeseries avg(builtin:host.cpu.steal), by:{dt.entity.host}",
+                    "dt.host.cpu.steal from OneAgent, percent. Empty until the Linux guest is monitored by OneAgent. This tile does not use the z/VM LPAR variable.",
+                    "timeseries avg(dt.host.cpu.steal), by:{dt.entity.host}",
                     0,
                     11,
                     12,
@@ -1046,8 +1132,8 @@ def main() -> None:
                 ),
                 _tile(
                     "OneAgent CPU usage",
-                    "builtin:host.cpu.usage. Compare with steal. Usage without steal is work inside Linux. This tile does not use the z/VM LPAR variable.",
-                    "timeseries avg(builtin:host.cpu.usage), by:{dt.entity.host}",
+                    "dt.host.cpu.usage. Compare with steal. Usage without steal is work inside Linux. This tile does not use the z/VM LPAR variable.",
+                    "timeseries avg(dt.host.cpu.usage), by:{dt.entity.host}",
                     12,
                     11,
                     12,
@@ -1100,9 +1186,9 @@ def main() -> None:
     }
     for name, body in dyn.items():
         (DYNATRACE / name).write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
-    for event in EVENTS_SPEC:
-        name = event.pop("fileName")
-        (EVENTS / name).write_text(json.dumps(event, indent=2) + "\n", encoding="utf-8")
+    for alert in EVENTS_SPEC:
+        for folder, body in ((EVENTS, _classic_event(alert)), (DETECTORS, _detector(alert))):
+            (folder / alert["name"]).write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -20,13 +20,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Docker Compose demo for the fixture Feilong server, the exporter, Prometheus, and Grafana. The fixture is synthetic. Image tags are pinned.
 - `zvm-agent` process totals for Java, Tomcat, WebLogic, and an HTTP server: up, process count, CPU time, resident memory, and threads. Command lines are not labels. Heap and request rates are not collected. `--light` skips the process scan.
 - Collector templates for Dynatrace, Grafana Cloud, and Splunk Observability Cloud. They are templates. No tokens, and none of them has been run against a live tenant. The Dynatrace template converts cumulative sums to delta, because Dynatrace does not ingest cumulative counters.
+- Dynatrace alerts as anomaly detectors with DQL queries, in `dashboards/dynatrace/anomaly-detectors/`. The metric events for Dynatrace Classic stay until Dynatrace retires them.
 
 ### Changed
 
 - CodeRabbit reviews non-draft pull requests to `main`. Generated dashboard JSON is excluded. The merge rule is in `CONTRIBUTING.md`.
+- The Dynatrace examples use a platform token (`Bearer`, `openpipeline:metrics:ingest`). Access tokens still work on Classic and hybrid environments, and the README shows how.
+- The Dynatrace diagnosis tiles query `dt.host.cpu.steal` and `dt.host.cpu.usage`, the names DQL uses, instead of the Classic `builtin:` names.
 
 ### Fixed
 
+- The README no longer says that Dynatrace accepts OTLP over gRPC. It accepts HTTP only.
 - Each vmcp command backs off on its own (#26). One failing command, such as `QUERY ALLOC` without class D, no longer delays `INDICATE LOAD` and the other `QUERY ALLOC` by up to 15 minutes. `zvm.vmcp.up`, `zvm.vmcp.cache_age`, `zvm.vmcp.command_duration`, and `zvm.vmcp.consecutive_failures` keep their names and alerts, now computed over the three commands. A failed command's last good samples are no longer served, neither by this collector nor from the stale snapshot, and the README now says so. Each wait starts when the command ends, and `zvm.vmcp.command_duration` adds up the last run of each command.
 - A vmcp command that fails 1024 times in a row, about 11 days, no longer stops the collection with an overflow error.
 - `QUERY ALLOC` parsing follows Feilong's parser, so `zvm.paging.*` and `zvm.spool.*` match Feilong's host info. An extent on a volume labeled `USABLE` was skipped as the usable summary line. A `SHARED` spool extent was summed. An extent line that did not parse lowered the total, and continuation lines without a volid were dropped. An exact `SUMMARY` is now kept, and abbreviated `SUMMARY` counts are replaced by the extent sums only when those sums round to them. Counts with `T`/`P` or decimal suffixes parse. A real z/VM 7.4 `QUERY ALLOC PAGE` response is a test fixture.

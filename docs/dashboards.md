@@ -9,7 +9,7 @@ This pack is a thin view over the exporter plus Linux guest metrics you already 
 | This exporter, Feilong | `zvm_exporter_up`, `zvm_system_info`, `zvm_host_memory_usage_bytes`, `zvm_host_memory_limit_bytes`, `zvm_guest_cpu_time_seconds_total`, `zvm_guest_cpu_count_cpus`, `zvm_guest_memory_usage_bytes`, `zvm_guest_memory_limit_bytes`, `zvm_guest_memory_total_bytes`, `zvm_smapi_healthy` | Feilong URL. Guest series need the guests collector. |
 | This exporter, vmcp | `zvm_system_cpu_utilization`, `zvm_paging_utilization`, `zvm_spool_utilization`, `zvm_vmcp_up`, `zvm_vmcp_cache_age_seconds`, `zvm_vmcp_command_duration_seconds`, `zvm_vmcp_consecutive_failures` | `vmcp` enabled on a Linux on Z guest with class D and class G. Panels stay empty when it is off, except paging and spool when Feilong's host info includes them (feilong#995). |
 | node_exporter on Linux guests | `node_cpu_seconds_total`, `node_load1`, `node_memory_MemAvailable_bytes`, `node_memory_MemTotal_bytes`, `node_uname_info` | Grafana diagnosis and the steal alerts. Not used by the exporter. |
-| Dynatrace OneAgent | `builtin:host.cpu.steal`, `builtin:host.cpu.usage` | Dynatrace diagnosis tile and the steal metric event. Confirm the keys in your tenant. |
+| Dynatrace OneAgent | `dt.host.cpu.steal`, `dt.host.cpu.usage` (`builtin:host.cpu.steal` in the Classic metric event) | Dynatrace diagnosis tiles and the steal alert. Confirm the keys in your tenant. |
 
 `zvm_guest_memory_total_bytes` is Feilong `total_memory` converted as kilobytes. That unit is an assumption. Check it on a real system before you trust the overcommit ratio. `zvm_guest_memory_limit_bytes` is the Feilong maximum, not the directory definition, so the used/limit ratio can look smaller than the guest's real footprint.
 
@@ -148,11 +148,27 @@ Start Prometheus, stop the exporter, and open `http://127.0.0.1:9090/alerts`. `Z
 
 ## Dynatrace
 
-Send OTLP metrics to `https://{env}.live.dynatrace.com/api/v2/otlp/v1/metrics` with an API token that has `metrics.ingest`. The exporter's OTel names are the metric keys (`zvm.system.cpu.utilization`, not the Prometheus underscore form). Resource attributes from process start use the same keys as `zvm.system.info`, including `host.name`, `host.arch`, `deployment.environment.name`, and `zvm.lpar.name`. `host.id` is not set.
+Send OTLP metrics to `https://{env}.live.dynatrace.com/api/v2/otlp/v1/metrics` with a platform token that has `openpipeline:metrics:ingest`. State-change events also need `openpipeline:logs:ingest`. Access tokens (Dynatrace Classic) are covered in the README. The exporter's OTel names are the metric keys (`zvm.system.cpu.utilization`, not the Prometheus underscore form). Resource attributes from process start use the same keys as `zvm.system.info`, including `host.name`, `host.arch`, `deployment.environment.name`, and `zvm.lpar.name`. `host.id` is not set.
 
 The files in `dashboards/dynatrace/zvm-*.json` are Dynatrace Dashboards documents, schema version 21: `version`, `variables`, `tiles`, and `layouts`. That is the JSON Download writes from the Dashboards app. To import one, open Dashboards and select Upload, then choose the file. Each data tile has `type` `data`, a DQL `query`, and `visualization`. Empty `visualizationSettings` and `querySettings` objects are omitted. Variable defaults are `*`, not a tenant id. A markdown tile at the top is the title, because the document content has no separate name field. The upload uses the file as the dashboard. Variables `system`, `lpar`, and `guest` are query variables. `lpar` depends on `system`. z/VM tiles look up `zvm.system.info` so a host remains only when its LPAR is selected. OneAgent tiles are not filtered by LPAR. The guest CPU tile is the cumulative counter. Apply a rate in the tile if you need cores.
 
-`dashboards/dynatrace/metric-events/*.json` follows the Settings schema `builtin:anomaly-detection.metric-events`. Load them with the Settings API or Monaco (`POST /api/v2/settings/objects`). `violatingSamples` is at least 3 out of `samples`. Selectors use the `:avg` fold. The schema has no `severity` field. `eventType` is `AVAILABILITY` or `RESOURCE_CONTENTION`. `zvm-exporter-missing.json` sets `alertOnNoData` to true and a threshold below any real value, so it fires when the metric stops arriving and does not fire when the value is 0. `zvm-feilong-down.json` fires when `zvm.exporter.up` is present and its average is below 1, with `alertOnNoData` false. `zvm-smapi-down.json` is the SMAPI warning. `zvm-overcommit-high.json` is the guest-total over host-limit ratio above 1.5, and it is `RESOURCE_CONTENTION` only. Confirm `builtin:host.cpu.steal` in your metric browser before enabling the steal event. Paging, spool, and overcommit events are warning.
+The alerts come in two formats with the same names, thresholds, and samples. Load one of them, not both, or each problem is reported twice.
+
+`dashboards/dynatrace/anomaly-detectors/*.json` is for the latest Dynatrace. The files follow the Settings schema `builtin:davis.anomaly-detectors`: a DQL query with a static threshold. They need a Dynatrace Platform Subscription (DPS). Load them with a platform token that has `settings:schemas:read`, `settings:objects:read`, and `settings:objects:write`, and `iam:service-users:use` to assign the service user. `actor` is the service user that runs the queries. It needs `storage:buckets:read` and `storage:metrics:read`. It is `null` in the files because it is different in every account:
+
+```bash
+jq -s --arg actor "$DT_SERVICE_USER_ID" \
+  'map(.value.executionSettings.actor = $actor)' \
+  dashboards/dynatrace/anomaly-detectors/*.json |
+curl --fail-with-body \
+  "https://${DT_ENV_ID}.apps.dynatrace.com/platform/classic/environment-api/v2/settings/objects?validateOnly=true" \
+  --header "Authorization: Bearer ${DT_PLATFORM_TOKEN}" \
+  --header 'Content-Type: application/json' --data @-
+```
+
+`validateOnly=true` only checks the objects. Remove it to create them. The address contains `classic`, but it is the platform address of the Settings API. The files and this command have not been run against a live tenant. Before you rely on `zvm-exporter-missing.json`, stop the exporter once and check that the alert opens.
+
+`dashboards/dynatrace/metric-events/*.json` is for Dynatrace Classic, and stays until Dynatrace retires metric events. It follows the Settings schema `builtin:anomaly-detection.metric-events`. Load them with the Settings API or Monaco (`POST /api/v2/settings/objects`) and an access token that has `settings.write`. `violatingSamples` is at least 3 out of `samples`. Selectors use the `:avg` fold. The schema has no `severity` field. `eventType` is `AVAILABILITY` or `RESOURCE_CONTENTION`. `zvm-exporter-missing.json` sets `alertOnNoData` to true and a threshold below any real value, so it fires when the metric stops arriving and does not fire when the value is 0. `zvm-feilong-down.json` fires when `zvm.exporter.up` is present and its average is below 1, with `alertOnNoData` false. `zvm-smapi-down.json` is the SMAPI warning. `zvm-overcommit-high.json` is the guest-total over host-limit ratio above 1.5, and it is `RESOURCE_CONTENTION` only. Confirm `dt.host.cpu.steal`, or `builtin:host.cpu.steal` on Classic, in your metric browser before enabling the steal event. Paging, spool, and overcommit events are warning.
 
 ## Comparison
 

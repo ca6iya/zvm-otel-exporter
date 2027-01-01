@@ -436,7 +436,7 @@ Other limits found while reading Feilong 1.6:
 
 Three backend templates sit next to that file. Each one is a template. None of them has been run against a live tenant, and none of them contains a token. Copy the endpoint from the product UI.
 
-* [Dynatrace](examples/otel-collector-dynatrace.yaml) uses `otlphttp`. Set `DT_OTLP_ENDPOINT` to the base URL, with no `/v1/metrics` suffix, and `DT_API_TOKEN` to a token with `metrics.ingest`. The metrics pipeline runs `cumulativetodelta` before `batch`, with `initial_value: drop`. That processor is in collector-contrib, not the core collector. The first observation is kept and not sent, so a guest CPU total from before that point is not reported as one delta.
+* [Dynatrace](examples/otel-collector-dynatrace.yaml) uses `otlphttp`. Set `DT_OTLP_ENDPOINT` to the base URL, with no `/v1/metrics` suffix, and `DT_PLATFORM_TOKEN` to a platform token with `openpipeline:metrics:ingest`. A commented line covers access tokens (Dynatrace Classic). The metrics pipeline runs `cumulativetodelta` before `batch`, with `initial_value: drop`. That processor is in collector-contrib, not the core collector. The first observation is kept and not sent, so a guest CPU total from before that point is not reported as one delta.
 * [Grafana Cloud](examples/otel-collector-grafana.yaml) uses `otlphttp`. Set `GRAFANA_OTLP_ENDPOINT` and `GRAFANA_OTLP_AUTHORIZATION` from the stack's OpenTelemetry tile. The host depends on the stack.
 * [Splunk Observability Cloud](examples/otel-collector-splunk.yaml) sends metrics with the `signalfx` exporter, which the core collector does not include. Set `SPLUNK_REALM` and `SPLUNK_ACCESS_TOKEN`. It does not send state-change logs. Splunk's gateway uses HEC for logs, and that path is not in the template.
 
@@ -457,7 +457,7 @@ The SDK exports cumulative sums. Prometheus accepts that. Dynatrace does not ing
 
 ## Dynatrace
 
-You can skip the collector and post OTLP/HTTP straight at a Dynatrace environment. That post is still cumulative, so Dynatrace drops the counters. Gauges are unaffected. Use the collector template when the counters have to arrive. Create an API token with the `metrics.ingest` scope and copy the OTLP URL from the Dynatrace UI rather than guessing a region host. The SaaS metrics path is:
+You can skip the collector and post OTLP/HTTP straight at a Dynatrace environment. That post is still cumulative, so Dynatrace drops the counters. Gauges are unaffected. Use the collector template when the counters have to arrive. Create a platform token with the `openpipeline:metrics:ingest` scope, preferably for a service user, and copy the OTLP URL from the Dynatrace UI rather than guessing a region host. The SaaS metrics path stays on the `live` host; there is no OTLP path on `apps.dynatrace.com`:
 
 `https://{your-environment-id}.live.dynatrace.com/api/v2/otlp/v1/metrics`
 
@@ -467,16 +467,19 @@ zvm-otel-exporter \
   --otlp \
   --otlp-protocol http \
   --otlp-endpoint "https://${DT_ENV_ID}.live.dynatrace.com/api/v2/otlp/v1/metrics" \
-  --otlp-header "Authorization=Api-Token ${DT_API_TOKEN}"
+  --otlp-header "Authorization=bearer-env:DT_PLATFORM_TOKEN"
 ```
 
-Prefer `ZVM_EXPORTER_OTLP_HEADERS` as JSON so the token is not in the process list:
+The exporter reads `DT_PLATFORM_TOKEN` from its environment when it sends, so the token is not in the process list. `bearer-file:PATH` reads it from a file on every export, which suits token rotation.
+
+Dynatrace is replacing access tokens (classic) with platform tokens. A platform token cannot do more than its user, and an administrator can see, disable, and rotate it for the whole account. An environment on Dynatrace Classic accepts only access tokens, a hybrid one accepts both, and the latest Dynatrace accepts only platform tokens. See [Dynatrace's upgrade guide](https://docs.dynatrace.com/latest/best-practices/set-up-your-environment/upgrade-from-access-tokens-classic). Until your environment accepts platform tokens, use an access token with `metrics.ingest`:
 
 ```bash
-export ZVM_EXPORTER_OTLP_HEADERS='{"Authorization":"Api-Token '"${DT_API_TOKEN}"'"}'
+export DT_CLASSIC_AUTH="Api-Token ${DT_API_TOKEN}"
+zvm-otel-exporter ... --otlp-header "Authorization=env:DT_CLASSIC_AUTH"
 ```
 
-gRPC to the same environment uses `https://{your-environment-id}.live.dynatrace.com/api/v2/otlp` and the same `Authorization` header. The collector example has this exporter commented out. This path has not been exercised against a live Dynatrace tenant; confirm the active token scope and the endpoint shown in your environment before relying on it.
+Dynatrace does not accept OTLP over gRPC, so keep `--otlp-protocol http`. The collector example has this exporter commented out. This path has not been exercised against a live Dynatrace tenant; confirm the active token scope and the endpoint shown in your environment before relying on it.
 
 Dynatrace keeps the dotted metric names. Dimension cardinality follows guests, NICs, and volumes, so leave minidisks and PCI functions off until you want those series.
 

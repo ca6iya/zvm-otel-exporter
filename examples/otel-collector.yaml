@@ -23,11 +23,11 @@ exporters:
   # Direct OTLP/HTTP to Dynatrace. The collector appends /v1/metrics.
   # Dynatrace drops cumulative counters. Use otel-collector-dynatrace.yaml,
   # which runs cumulativetodelta before export.
-  # Create an API token with the metrics.ingest scope.
+  # Create a platform token with the openpipeline:metrics:ingest scope.
   # otlphttp/dynatrace:
   #   endpoint: https://${DT_ENV_ID}.live.dynatrace.com/api/v2/otlp
   #   headers:
-  #     Authorization: "Api-Token ${DT_API_TOKEN}"
+  #     Authorization: "Bearer ${DT_PLATFORM_TOKEN}"
 
 service:
   pipelines:
